@@ -1,0 +1,93 @@
+[package]
+name = "tmd750-linux"
+version = "0.1.0"
+authors = ["swiftraccoon"]
+categories = ["command-line-utilities"]
+edition = "2024"
+keywords = ["kenwood", "tmd750", "linux", "ssh", "ham-radio"]
+license = "GPL-2.0-or-later"
+publish = false
+readme = "README.md"
+repository = "https://github.com/swiftraccoon/tmd750-linux"
+rust-version = "1.99"
+description = "Persistent SSH access to the Linux system in the Kenwood TM-D750 operation panel"
+
+[features]
+emulator = ["tmd750-emu/unicorn"]
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+cli-console = { path = "kenwood/crates/cli-console" }
+kenwood-tmd750 = { path = "kenwood/crates/tmd750" }
+kenwood-transport = { path = "kenwood/crates/kenwood-transport" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ssh-key = { version = "0.6", features = ["ed25519"] }
+thiserror = "2"
+time = "0.3"
+tiny_http = "0.12"
+tmd750-panel = { path = "kenwood/crates/tmd750-panel" }
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+tmd750-emu = { path = "kenwood/crates/tmd750-emu" }
+tmd750-fw = { path = "kenwood/crates/tmd750-fw" }
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+
+[workspace.lints.rust]
+elided_lifetimes_in_paths = "deny"
+let_underscore_drop = "deny"
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+non_ascii_idents = "deny"
+single_use_lifetimes = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+unused_crate_dependencies = "deny"
+unused_import_braces = "deny"
+unused_qualifications = "deny"
+unused_results = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+expect_used = "deny"
+indexing_slicing = "deny"
+missing_assert_message = "deny"
+missing_const_for_fn = "deny"
+nursery = { level = "deny", priority = -1 }
+panic = "deny"
+pedantic = { level = "deny", priority = -1 }
+restriction = { level = "allow", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+format_push_string = "deny"
+infinite_loop = "deny"
+mem_forget = "deny"
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
+todo = "deny"
+unimplemented = "deny"
+redundant_pub_crate = "allow"
+
+[workspace.lints.rustdoc]
+bare_urls = "deny"
+broken_intra_doc_links = "deny"
+invalid_codeblock_attributes = "deny"
+missing_crate_level_docs = "deny"
+private_intra_doc_links = "deny"
+unescaped_backticks = "deny"

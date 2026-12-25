@@ -1,0 +1,110 @@
+# Dependency policy for cargo-deny. The documented check denies warnings, so an
+# exception or allowance that matches nothing fails until it is removed.
+#
+# The explicit target list covers every platform we ship to (macOS arm64 and
+# x86_64, Linux x86_64 and aarch64, Windows x86_64). Without it cargo-deny uses
+# the host platform only and filters out dependencies gated for other targets.
+[graph]
+all-features = true
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+  # ssh-key 0.6 requires curve25519-dalek 4.1.3. The advisory affects only the
+  # nightly-only AVX-512 backend; this project builds on stable Rust.
+  { id = "RUSTSEC-2026-0620", reason = "ssh-key 0.6 requires curve25519-dalek 4.1.3; the advisory affects only the nightly-only AVX-512 backend and this project builds on stable Rust." },
+]
+
+[licenses]
+version = 2
+allow = [
+  "GPL-2.0-or-later",
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+  "Unlicense",
+  "0BSD",
+]
+confidence-threshold = 0.8
+
+# The optional emulator feature uses Unicorn 2.1.2. Its manifest spells the
+# license GPL-2.0, the deprecated SPDX identifier for GPL-2.0-only. Clarify the
+# expression so cargo-deny does not report a deprecated identifier warning.
+[[licenses.clarify]]
+name = "unicorn-engine"
+version = "=2.1.2"
+expression = "GPL-2.0-only"
+license-files = []
+
+[[licenses.exceptions]]
+allow = ["GPL-2.0-only"]
+name = "unicorn-engine"
+version = "=2.1.2"
+
+[bans]
+multiple-versions = "deny"
+# Path dependencies in this repository do not carry a version constraint.
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+  # serialport 4.10 uses nix 0.26, which uses bitflags 1. The rest of the graph
+  # uses bitflags 2.
+  { crate = "bitflags@1", reason = "serialport 4.10 uses nix 0.26 which uses bitflags 1; the rest of the graph uses bitflags 2." },
+  # ssh-key 0.6 pulls digest 0.10 through curve25519-dalek 4. sha2 0.11 uses
+  # block-buffer 0.12.
+  { crate = "block-buffer@0.10", reason = "ssh-key 0.6 pulls digest 0.10 through curve25519-dalek 4; sha2 0.11 uses block-buffer 0.12." },
+  # ssh-key 0.6 pulls sha2 0.10 and curve25519-dalek 4. sha2 0.11 uses
+  # cpufeatures 0.3.
+  { crate = "cpufeatures@0.2", reason = "ssh-key 0.6 pulls sha2 0.10 and curve25519-dalek 4; sha2 0.11 uses cpufeatures 0.3." },
+  # ssh-key 0.6 uses cipher 0.4 and digest 0.10. sha2 0.11 uses
+  # crypto-common 0.2.
+  { crate = "crypto-common@0.1", reason = "ssh-key 0.6 uses cipher 0.4 and digest 0.10; sha2 0.11 uses crypto-common 0.2." },
+  # ssh-key 0.6 uses digest 0.10 through curve25519-dalek 4. sha2 0.11 uses
+  # digest 0.11.
+  { crate = "digest@0.10", reason = "ssh-key 0.6 uses digest 0.10 through curve25519-dalek 4; sha2 0.11 uses digest 0.11." },
+  # ssh-key 0.6 uses rand_core 0.6. The rest of the graph uses getrandom 0.4.
+  { crate = "getrandom@0.2", reason = "ssh-key 0.6 uses rand_core 0.6; the rest of the graph uses getrandom 0.4." },
+  # serialport 4.10 uses nix 0.26. The rest of the graph uses nix 0.31.
+  { crate = "nix@0.26", reason = "serialport 4.10 uses nix 0.26; the rest of the graph uses nix 0.31." },
+  # The installer uses rand_core 0.6 and ssh-key 0.6 requires it. The rest of
+  # the graph uses rand_core 0.10.
+  { crate = "rand_core@0.6", reason = "the installer uses rand_core 0.6 and ssh-key 0.6 requires it; the rest of the graph uses rand_core 0.10." },
+  # ssh-key 0.6 uses sha2 0.10 through ed25519-dalek 2.2. The installer uses
+  # sha2 0.11.
+  { crate = "sha2@0.10", reason = "ssh-key 0.6 uses sha2 0.10 through ed25519-dalek 2.2; the installer uses sha2 0.11." },
+  # curve25519-dalek-derive (through ssh-key 0.6) uses syn 2. clap_derive,
+  # serde_derive, and thiserror-impl use syn 3.
+  { crate = "syn@2", reason = "curve25519-dalek-derive (through ssh-key 0.6) uses syn 2 while clap_derive, serde_derive, and thiserror-impl use syn 3." },
+  # windows-sys 0.61 uses windows-link 0.2. windows-sys 0.101 uses
+  # windows-link 0.101.
+  { crate = "windows-link@0.2", reason = "windows-sys 0.61 uses windows-link 0.2; windows-sys 0.101 uses windows-link 0.101." },
+  # serialport 4.10 uses windows-sys 0.52. Other crates use windows-sys 0.61
+  # and 0.101.
+  { crate = "windows-sys@0.52", reason = "serialport 4.10 uses windows-sys 0.52; other crates use windows-sys 0.61 and 0.101." },
+  # errno, mio, rustix, socket2, and tempfile use windows-sys 0.61. clap uses
+  # windows-sys 0.101.
+  { crate = "windows-sys@0.61", reason = "errno, mio, rustix, socket2, and tempfile use windows-sys 0.61; clap uses windows-sys 0.101." },
+  # anstyle-query and anstyle-wincon use windows-sys 0.101. Other crates use
+  # windows-sys 0.52 and 0.61.
+  { crate = "windows-sys@0.101", reason = "anstyle-query and anstyle-wincon use windows-sys 0.101; other crates use windows-sys 0.52 and 0.61." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

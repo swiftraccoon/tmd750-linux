@@ -1,0 +1,4 @@
+* text=auto eol=lf
+bundle/dropbear binary
+bundle/dropbear_ed25519_host_key binary
+bundle/lib/* binary

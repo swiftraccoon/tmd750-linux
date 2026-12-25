@@ -1,0 +1,4 @@
+[submodule "kenwood"]
+	path = kenwood
+	url = https://github.com/swiftraccoon/kenwood.git
+	shallow = true

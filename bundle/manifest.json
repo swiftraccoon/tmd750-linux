@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "dropbear_version": "2022.83",
+  "files": [
+    {
+      "path": "dropbear",
+      "size": 104904,
+      "sha256": "57a1fb24fa27088e1b0c0f130be492dc097a6fca971af47da008262b1d18ca3e",
+      "mode": "0755",
+      "license": "Dropbear (MIT-like)"
+    },
+    {
+      "path": "dropbear_ed25519_host_key",
+      "size": 83,
+      "sha256": "7fe6753456b6d63eebb775fcadea6b061f506b3436bba8578c06aa2aea9f5021",
+      "mode": "0600",
+      "license": "Test host key (Dropbear format)"
+    },
+    {
+      "path": "lib/libcrypt.so.1",
+      "size": 198056,
+      "sha256": "c90919c4a3baa26c810c09e2a04004d90876094cabc775791281b0b3ac52d595",
+      "mode": "0644",
+      "license": "libxcrypt (LGPL-2.1-or-later)"
+    },
+    {
+      "path": "lib/libtomcrypt.so.1.0.1",
+      "size": 722244,
+      "sha256": "ed678429d95312fc47552f10631ebae0acfe96d9e21fa596df3c9dc220cb9ad1",
+      "mode": "0644",
+      "license": "LibTomCrypt (public domain or WTFPL-2)"
+    },
+    {
+      "path": "lib/libtommath.so.1.2.0",
+      "size": 66952,
+      "sha256": "2f7ddb22d2da48296705ddffcb37c7757eef117eb92f5d04fe03e21a8aa62ea4",
+      "mode": "0644",
+      "license": "LibTomMath (Unlicense)"
+    },
+    {
+      "path": "lib/libgmp.so.10.4.1",
+      "size": 330620,
+      "sha256": "a0785237d16abdb15de0787553376c9108fc539dd12b98d2f976dba25b7334dc",
+      "mode": "0644",
+      "license": "GMP (LGPL-3.0-or-later or GPL-2.0-or-later)"
+    },
+    {
+      "path": "lib/libz.so.1.3.2",
+      "size": 63116,
+      "sha256": "d6b45b365ae099ee936c90386c7a15cc053b9cd7e02224970f7de6f137f4e87c",
+      "mode": "0755",
+      "license": "zlib (Zlib)"
+    },
+    {
+      "path": "lib/libc.so.6",
+      "size": 1050188,
+      "sha256": "c52099747874aaf2215df41680b4ee368c07d6eb83fef65e72bec08a5dfed1e6",
+      "mode": "0755",
+      "license": "glibc (LGPL-2.1-or-later)"
+    },
+    {
+      "path": "lib/ld-linux-armhf.so.3",
+      "size": 118216,
+      "sha256": "e0198650dc3d2da44a6c10a8feef97ea333c9aea6fca6031c8fd53fee7fc7be4",
+      "mode": "0755",
+      "license": "glibc (LGPL-2.1-or-later)"
+    }
+  ],
+  "symlinks": [
+    {
+      "path": "lib/libtomcrypt.so.1",
+      "target": "libtomcrypt.so.1.0.1"
+    },
+    {
+      "path": "lib/libtommath.so.1",
+      "target": "libtommath.so.1.2.0"
+    },
+    {
+      "path": "lib/libgmp.so.10",
+      "target": "libgmp.so.10.4.1"
+    },
+    {
+      "path": "lib/libz.so.1",
+      "target": "libz.so.1.3.2"
+    }
+  ]
+}
