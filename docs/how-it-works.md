@@ -224,20 +224,20 @@ sequenceDiagram
     participant R as Radio (main unit)
     participant P as Panel Linux (root)
     U->>T: tmd750-linux install
-    T->>R: USB identify (ID, FV, TY); read D-STAR, WLAN and USB settings
-    T->>T: plan changes and blockers; apply D-STAR and WLAN settings
-    T->>T: load or generate SSH key; start HTTP server; build payload
-    T->>R: MCP write URL page 0x051900 and copies; exit MCP
+    T->>R: USB identify (ID, FV, TY), read D-STAR, WLAN and USB settings
+    T->>T: plan changes and blockers, apply D-STAR and WLAN settings
+    T->>T: load or generate SSH key, start HTTP server, build payload
+    T->>R: MCP write URL page 0x051900 and copies, exit MCP
     R-->>R: radio restarts
     P->>T: GET /x (XLX host file) and GET /p (command loop)
     T->>P: /cmd: install Dropbear bundle, key, passwd, unit, drop-in
     P-->>T: /out: command output and exit status
-    T->>P: /cmd: start Dropbear; verify
-    T->>P: ssh -i key root@radio: id; uname -a
+    T->>P: /cmd: start Dropbear, verify
+    T->>P: ssh -i key root@radio: id, uname -a
     T->>P: /cmd: __quit__ (end command loop)
-    T->>R: MCP restore original URL page and copies; exit MCP
+    T->>R: MCP restore original URL page and copies, exit MCP
     R-->>R: radio restarts
-    T->>P: ssh: systemctl reboot; wait for SSH; verify
+    T->>P: ssh: systemctl reboot, wait for SSH, verify
     T-->>U: key path, radio IP, ssh command, verification result
 ```
 
