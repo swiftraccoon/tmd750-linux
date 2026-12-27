@@ -45,8 +45,8 @@ mod systemd {
     use tmd750_fw::rootfs::Inventory;
     use tmd750_linux::bundle::{FILES, SYMLINKS, verify};
     use tmd750_linux::overlay::{
-        MODE_DIR, MODE_FILE, MODE_KEY, MODE_SHADOW, ROOT_HOME, armhf_conf, authorized_keys,
-        dropbear_unit, edit_passwd, wpa_dropin,
+        HEAD_PROFILE, MODE_DIR, MODE_FILE, MODE_KEY, MODE_SCRIPT, MODE_SHADOW, ROOT_HOME,
+        armhf_conf, authorized_keys, dropbear_unit, edit_passwd, guard_head_profile, wpa_dropin,
     };
 
     type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -85,7 +85,8 @@ daemon:*:19000:0:99999:7:::\n";
         let wants = systemd.join("multi-user.target.wants");
         let wpa = systemd.join("wpa_supplicant@wlan0.service.d");
         let ld = upper.join("ld.so.conf.d");
-        for directory in [&lib, &ssh, &wants, &wpa, &ld] {
+        let profile = upper.join("profile.d");
+        for directory in [&lib, &ssh, &wants, &wpa, &ld, &profile] {
             fs::create_dir_all(directory)?;
         }
 
@@ -138,6 +139,12 @@ daemon:*:19000:0:99999:7:::\n";
             MODE_SHADOW,
         )?;
         write_file(&ld.join("armhf.conf"), armhf_conf().as_bytes(), MODE_FILE)?;
+        let profile_script = guard_head_profile("/usr/bin/ex5240-Head_main -diSTM0 &\n")?;
+        write_file(
+            &profile.join("ex5240-head.sh"),
+            profile_script.as_bytes(),
+            MODE_SCRIPT,
+        )?;
         Ok(())
     }
 
@@ -233,6 +240,17 @@ daemon:*:19000:0:99999:7:::\n";
             "armhf.conf content"
         );
         assert_eq!(mode(&armhf), MODE_FILE, "armhf.conf permissions");
+        let profile = upper.join("profile.d/ex5240-head.sh");
+        assert_eq!(
+            fs::read_to_string(&profile)?,
+            guard_head_profile("/usr/bin/ex5240-Head_main -diSTM0 &\n")?,
+            "panel profile content"
+        );
+        assert_eq!(mode(&profile), MODE_SCRIPT, "panel profile permissions");
+        assert_eq!(
+            HEAD_PROFILE, "/etc/profile.d/ex5240-head.sh",
+            "panel profile path"
+        );
         Ok(())
     }
 

@@ -59,8 +59,9 @@ Coverage:
   padding, other bytes preserved), copies, `--probe-url` scheme and quoting,
   shared field validation.
 - `overlay`: passwd edit (factory, already edited, missing root, extra lines),
-  unit and drop-in exact contents, path table, mode constants, permissions,
-  `KillMode=process`, backup stamps.
+  panel profile guard (factory, idempotent, CRLF, indentation, missing launch
+  line, `sh -n`), unit and drop-in exact contents, path table, mode constants,
+  permissions, `KillMode=process`, backup stamps.
 - `bundle`: manifest matches the embedded files and hashes, every file
   present, symlink targets and collisions, manifest JSON errors.
 - `server`: fake radio HTTP client fetches `/x`, `/p`, `/cmd`, posts `/out`,
@@ -83,7 +84,7 @@ Coverage:
 - `shell`: command script with `--post-file` and `--post-data` fallback, fake
   `wget` execution, private temporary directory, exit marker parsing and CRLF.
 - `install`: settings preflight, state reset, reboot change logic, scripts,
-  backup and restore behavior.
+  panel profile backup and restore, backup and restore behavior.
 - `tests/cli.rs`: clap parsing, help, exit codes, config round-trip, scoped
   environment variables.
 - `tests/url.rs`, `tests/overlay.rs`, `tests/server.rs`: integration coverage
@@ -199,19 +200,22 @@ TMD750_SSH_KEY=/path/to/tmd750-linux_ed25519 \
 ```
 
 The test's `check_p19_and_v103` asserts
-`/upper/dropbear/dropbear_ed25519_host_key` is present. The bundle carries a
-host key for this test; with `host_key = "generate"` the installer removes an
-existing bundled host key before first start so `dropbear -R` generates a
-unique key per radio, and with `host_key = "bundle"` it keeps the bundled key.
+`/upper/dropbear/dropbear_ed25519_host_key` is present and that
+`/upper/profile.d/ex5240-head.sh` contains the panel profile guard. The bundle
+carries a host key for this test; with `host_key = "generate"` the installer
+removes an existing bundled host key before first start so `dropbear -R`
+generates a unique key per radio, and with `host_key = "bundle"` it keeps the
+bundled key.
 
 The repository's `tests/systemd.rs` checks the p19 overlay built from the
-embedded bundle and, with firmware, that the v1.03 root filesystem lacks
-Dropbear and `libcrypt.so.1`. The full v1.03 systemd, Dropbear and SSH boot is
-the kenwood `panel_update` test above. `tests/systemd.rs` is `#[ignore]` and
-needs no `bwrap`, `qemu-arm-static` or `nsenter`; the v1.03 root filesystem
-check needs `debugfs`. It reads `TMD750_V102_RELEASE`, `TMD750_V103_ZIP`,
-`TMD750_V103_KEY` and `TMD750_V103_PREFIX_MASK`; it uses the embedded bundle
-and does not read `TMD750_DROPBEAR_BUNDLE`, `TMD750_P19_IMAGE` or
+embedded bundle, including the guarded panel profile, and, with firmware, that
+the v1.03 root filesystem lacks Dropbear and `libcrypt.so.1`. The full v1.03
+systemd, Dropbear and SSH boot is the kenwood `panel_update` test above.
+`tests/systemd.rs` is `#[ignore]` and needs no `bwrap`, `qemu-arm-static` or
+`nsenter`; the v1.03 root filesystem check needs `debugfs`. It reads
+`TMD750_V102_RELEASE`, `TMD750_V103_ZIP`, `TMD750_V103_KEY` and
+`TMD750_V103_PREFIX_MASK`; it uses the embedded bundle and does not read
+`TMD750_DROPBEAR_BUNDLE`, `TMD750_P19_IMAGE` or
 `TMD750_SSH_KEY`:
 
 ```sh
@@ -308,6 +312,11 @@ observed result. Keep independent reads and restores in this document.
 5. Verify the v1.03 post-update checks: p19 contents, Dropbear, key login,
    serial console, injection, `e2fsck -fn` on the active rootfs and p19,
    PARTUUID, QuickBoot, and radio functions.
+6. Open an interactive SSH session and verify that
+   `ps -ef | grep "[e]x5240-Head_main"` shows one process, the session has no
+   panel startup spam, and the panel keys respond while the session is open.
+   Run `uninstall` and verify `/etc/profile.d/ex5240-head.sh` is restored from
+   the p19 backup.
 
 ## Remaining gaps
 

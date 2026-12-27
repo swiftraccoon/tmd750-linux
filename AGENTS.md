@@ -54,7 +54,7 @@ login failed:
   directory holds third-party open-source binaries only (Dropbear and its
   libraries), with licenses in `bundle/LICENSES/`.
 - **The `kenwood` submodule is pinned.** It is a git submodule at commit
-  `fbd68251` (`shallow = true`). Kenwood crate changes go in the `kenwood`
+  `2689631e` (`shallow = true`). Kenwood crate changes go in the `kenwood`
   repository, not by editing files inside the submodule. To update the pin,
   commit in `kenwood`, then `git -C kenwood checkout <commit>` and commit the
   updated gitlink in this repository.

@@ -6,8 +6,9 @@
 //! verified p19 layout: Dropbear and its libraries under `/etc/dropbear`, the
 //! root key under `/etc/dropbear/home/.ssh`, the systemd unit and wants link,
 //! the WLAN drop-in that starts Dropbear after the panel restarts the WLAN
-//! service, and the `ld.so` parity files.
+//! service, the panel profile guard, and the `ld.so` parity files.
 
+use tmd750_panel::profile::HEAD_PROFILE as PANEL_HEAD_PROFILE;
 use tmd750_panel::services::{DROPBEAR_AUTHORIZED_KEYS, DROPBEAR_UNIT};
 
 use crate::error::{Error, Result};
@@ -46,6 +47,10 @@ pub const ARMHF_CONF_DIR: &str = "/etc/ld.so.conf.d";
 pub const ARMHF_CONF: &str = "/etc/ld.so.conf.d/armhf.conf";
 /// The dynamic linker cache on the overlay.
 pub const LD_SO_CACHE: &str = "/etc/ld.so.cache";
+/// The login profile script that starts the panel program.
+pub const HEAD_PROFILE: &str = PANEL_HEAD_PROFILE;
+/// The backup name of the login profile script on p19.
+pub const HEAD_PROFILE_BACKUP: &str = "ex5240-head.sh";
 /// The overlay upper directory inside p19.
 pub const UPPER_DIR: &str = "/mnt/upper";
 /// Root's home directory in the edited password file.
@@ -58,6 +63,8 @@ pub const MODE_KEY: u32 = 0o600;
 pub const MODE_DIR: u32 = 0o700;
 /// Mode of the shadow file.
 pub const MODE_SHADOW: u32 = 0o400;
+/// Mode of the panel profile script.
+pub const MODE_SCRIPT: u32 = 0o755;
 
 /// The Dropbear systemd unit for the given SSH port.
 ///
@@ -177,6 +184,18 @@ pub fn root_home(passwd: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Wrap the panel program launch in a running-instance check.
+///
+/// The script is returned unchanged when it already contains the guard.
+///
+/// # Errors
+///
+/// Returns [`Error::Overlay`] when the script has no launch line and no guard.
+pub fn guard_head_profile(script: &str) -> Result<String> {
+    tmd750_panel::profile::guard_head_launch(script)
+        .map_err(|error| Error::Overlay(error.to_string()))
 }
 
 /// The `authorized_keys` text for a public key: the trimmed key and one final

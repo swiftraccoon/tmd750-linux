@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Guard `/etc/profile.d/ex5240-head.sh` so an interactive SSH login does not
+  start a second `ex5240-Head_main` process, which printed panel startup logs
+  and blocked panel key presses. The installer backs up and restores the
+  original script.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added

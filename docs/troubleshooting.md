@@ -223,6 +223,33 @@ free space.
   Reinstall after the update, or check the filesystem with `e2fsck` as
   described in [Recovery](recovery.md#checking-p19-with-e2fsck).
 
+## Panel keys stop responding or interactive SSH shows panel startup spam
+
+**Symptom:** An interactive SSH session prints repeated `ex5240-Head_main`
+startup lines, and the radio stops responding to panel key presses while the
+session is open.
+
+**Cause:** `/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for every
+login shell. The factory script starts a second `ex5240-Head_main` on the SSH
+pty; it competes with the panel program for the panel hardware.
+
+**Fix:** Rerun `tmd750-linux install` with the updated binary. It wraps the
+launch line in a running-instance check, verifies the script with `sh -n`, and
+restores the original on `uninstall`. If the guard is already present, the
+installer leaves it alone.
+
+Verify after the install and reboot:
+
+```sh
+ps -ef | grep "[e]x5240-Head_main"
+sh -n /etc/profile.d/ex5240-head.sh
+```
+
+There should be one `ex5240-Head_main` process. If two are already running,
+reboot after applying the guard. To restore the original script manually, copy
+`ex5240-head.sh` from the p19 backup directory as described in
+[Recovery](recovery.md#panel-profile-guard).
+
 ## SSH permission denied
 
 **Symptom:** The install finishes but `ssh` prints `Permission denied

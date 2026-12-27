@@ -155,8 +155,8 @@ installer, its documentation and third-party open-source binaries.
 ## Uninstall and key removal
 
 `tmd750-linux uninstall` removes the SSH server and the installed public key
-from the radio, restores `/etc/passwd` and the URL, and stops Dropbear last.
-It saves the cleanup state before restoring the URL and removes the dedicated
-`known_hosts` file in the state directory when SSH cleanup succeeds. Your
-private key stays on your computer. To remove it as well, delete the private
-and public key files yourself.
+from the radio, restores `/etc/passwd`, `/etc/profile.d/ex5240-head.sh` and the
+URL, and stops Dropbear last. It saves the cleanup state before restoring the
+URL and removes the dedicated `known_hosts` file in the state directory when
+SSH cleanup succeeds. Your private key stays on your computer. To remove it as
+well, delete the private and public key files yourself.

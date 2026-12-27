@@ -138,6 +138,26 @@ The installer checks that `/etc` is an overlay with `upperdir=/mnt/upper`
 before writing, and checks free space on p19. The bundle is about 2.65 MB and
 p19 is 50 MiB.
 
+## The panel profile guard
+
+`/etc/profile` sources `/etc/profile.d/ex5240-head.sh` for every login shell.
+The factory script starts `ex5240-Head_main` in the background. At boot the
+serial console login starts the panel program; an interactive SSH login
+sources the same script and starts a second instance. The second instance
+competes for the panel hardware, prints its startup log to the SSH session, and
+blocks panel key presses while the session is open.
+
+The installer wraps the launch line in a running-instance check:
+
+```sh
+if ! ps -ef | grep -q "[e]x5240-Head_main"; then
+    /usr/bin/ex5240-Head_main -diSTM0 &
+fi
+```
+
+The guard preserves the rest of the script and the serial console logs. The
+installer backs up the original file on p19 and restores it on `uninstall`.
+
 ## The Dropbear bundle
 
 Dropbear is a small SSH server. The installer embeds a tested Debian armhf
@@ -251,6 +271,7 @@ sequenceDiagram
 | Authorized keys | `/etc/dropbear/home/.ssh/authorized_keys` and `/etc/dropbear/authorized_keys` | `uninstall` removes `/etc/dropbear` |
 | Host key | `/etc/dropbear/dropbear_ed25519_host_key`, generated on first start or the bundled key with `--host-key bundle` | `uninstall` removes `/etc/dropbear` |
 | Root home | `/etc/passwd` on p19 | `uninstall` restores the backup |
+| Panel profile guard | `/etc/profile.d/ex5240-head.sh` on p19 | `uninstall` restores the backup |
 | Shadow copy | `/etc/shadow` on p19 if absent | `uninstall` removes it if it was added |
 | systemd unit and wants link | `/etc/systemd/system/dropbear.service` and `multi-user.target.wants/` | `uninstall` removes both |
 | WLAN drop-in | `/etc/systemd/system/wpa_supplicant@wlan0.service.d/10-dropbear.conf` | `uninstall` removes it |
@@ -273,8 +294,9 @@ other flash partition; temporary files live in `/tmp`.
   the URL as a best effort, and prints the Wi-Fi, LAN, firewall and laptop IP
   checks.
 - Rerunning `install` is safe. It reuses the existing key, restarts Dropbear,
-  updates the bundle, unit and drop-in, refreshes the `known_hosts` entry, and
-  keeps the existing state and backups. The state is saved after each step.
+  updates the bundle, unit, drop-in and panel profile guard, refreshes the
+  `known_hosts` entry, and keeps the existing state and backups. The state is
+  saved after each step.
 - Reboot verification records the Dropbear main PID before the reboot, waits
   at least 600 seconds (10 minutes) for SSH, and accepts a changed PID or an
   observed down and up transition, so a still-running pre-reboot radio is not

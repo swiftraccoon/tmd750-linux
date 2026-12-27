@@ -4,11 +4,12 @@
 
 It gives you root SSH access to the Kenwood TM-D750's Linux panel system. It
 installs a Dropbear SSH server and your public key on the radio's persistent
-p19 partition and checks SSH after a reboot. It applies D-STAR and WLAN
-settings: supplied values replace existing valid values, defaults fill missing
-or invalid values, and Menu 664, 710 and 980 are forced to their required
-values. By default it restores the original XLX reflector hosts URL. See
-[Choosing a backup](recovery.md#choosing-a-backup). Run
+p19 partition, guards the panel profile so an interactive SSH login does not
+start a second panel program, and checks SSH after a reboot. It applies D-STAR
+and WLAN settings: supplied values replace existing valid values, defaults fill
+missing or invalid values, and Menu 664, 710 and 980 are forced to their
+required values. By default it restores the original XLX reflector hosts URL.
+See [Choosing a backup](recovery.md#choosing-a-backup). Run
 `tmd750-linux install --check` to preview the planned changes and blockers
 without writing to the radio; it reads settings in programming mode, so the
 radio restarts.
@@ -43,9 +44,19 @@ firmware image or any other flash partition.
 
 ## Is the change permanent?
 
-The SSH server, its libraries, your public key, the systemd unit and the WLAN
-drop-in live on p19, which survives reboots and the v1.03 firmware update. Run
-`tmd750-linux uninstall` to remove them.
+The SSH server, its libraries, your public key, the systemd unit, the WLAN
+drop-in and the panel profile guard live on p19, which survives reboots and the
+v1.03 firmware update. Run `tmd750-linux uninstall` to remove them and restore
+the original panel profile.
+
+## Why does interactive SSH show panel logs or stop the panel keys?
+
+The factory `/etc/profile.d/ex5240-head.sh` starts `ex5240-Head_main` on every
+login shell. An interactive SSH login therefore starts a second panel program
+that competes with the real one. The installer wraps the launch in a
+running-instance check, so interactive SSH does not start a second instance.
+Rerun `tmd750-linux install` with the updated binary to apply the guard;
+`uninstall` restores the original script.
 
 ## Will the radio reboot during the install?
 

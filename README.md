@@ -60,6 +60,8 @@ overwritten.
 - Your public key installed on the radio for root login.
 - Dropbear and its libraries on the persistent p19 partition, started after
   every boot.
+- A guarded panel profile so an interactive SSH login does not start a second
+  `ex5240-Head_main` process.
 - D-STAR and WLAN settings applied: values supplied with `--callsign`,
   `--gateway-callsign`, `--repeater-server`, `--wlan-ssid`, `--wlan-password`
   and `--wlan-security` replace existing valid values, and defaults fill

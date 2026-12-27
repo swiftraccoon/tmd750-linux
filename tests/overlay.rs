@@ -21,9 +21,10 @@ use toml as _;
 
 use tmd750_linux::overlay::{
     ARMHF_CONF, AUTHORIZED_KEYS, AUTHORIZED_KEYS_PARITY, DROPBEAR_BIN, DROPBEAR_DIR, DROPBEAR_HOME,
-    DROPBEAR_LIB_DIR, DROPIN, HOST_KEY, LD_SO_CACHE, MODE_DIR, MODE_FILE, MODE_KEY, MODE_SHADOW,
-    PASSWD, ROOT_HOME, SHADOW, UNIT, UPPER_DIR, WANTS_DIR, WANTS_LINK, armhf_conf, authorized_keys,
-    backup_dir, dropbear_unit, edit_passwd, root_home, wpa_dropin,
+    DROPBEAR_LIB_DIR, DROPIN, HEAD_PROFILE, HEAD_PROFILE_BACKUP, HOST_KEY, LD_SO_CACHE, MODE_DIR,
+    MODE_FILE, MODE_KEY, MODE_SCRIPT, MODE_SHADOW, PASSWD, ROOT_HOME, SHADOW, UNIT, UPPER_DIR,
+    WANTS_DIR, WANTS_LINK, armhf_conf, authorized_keys, backup_dir, dropbear_unit, edit_passwd,
+    guard_head_profile, root_home, wpa_dropin,
 };
 
 const FACTORY_PASSWD: &str = "root:x:0:0:root:/home/root:/bin/sh\n\
@@ -228,9 +229,52 @@ fn overlay_paths_match_the_verified_layout() {
         "armhf.conf path"
     );
     assert_eq!(LD_SO_CACHE, "/etc/ld.so.cache", "ld.so.cache path");
+    assert_eq!(
+        HEAD_PROFILE, "/etc/profile.d/ex5240-head.sh",
+        "panel profile path"
+    );
+    assert_eq!(
+        HEAD_PROFILE_BACKUP, "ex5240-head.sh",
+        "panel profile backup name"
+    );
     assert_eq!(UPPER_DIR, "/mnt/upper", "p19 upper directory");
     assert_eq!(MODE_FILE, 0o644, "ordinary file mode");
     assert_eq!(MODE_KEY, 0o600, "key file mode");
     assert_eq!(MODE_DIR, 0o700, "directory mode");
     assert_eq!(MODE_SHADOW, 0o400, "shadow mode");
+    assert_eq!(MODE_SCRIPT, 0o755, "panel profile mode");
+}
+
+#[test]
+fn guard_head_profile_wraps_the_launch() {
+    let script = "/usr/bin/ex5240-Head_main -diSTM0 &\n";
+    let guarded = guard_head_profile(script).unwrap();
+    assert!(
+        guarded.contains("if ! ps -ef | grep -q \"[e]x5240-Head_main\"; then"),
+        "the guard is added: {guarded}"
+    );
+    assert_eq!(
+        guard_head_profile(&guarded).unwrap(),
+        guarded,
+        "guarding again changes nothing"
+    );
+    assert!(
+        guard_head_profile("#!/bin/sh\n").is_err(),
+        "a missing launch line is reported"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_head_profile_is_valid_shell() -> Result<(), Box<dyn std::error::Error>> {
+    let script = guard_head_profile("/usr/bin/ex5240-Head_main -diSTM0 &\n")?;
+    let temporary = tempfile::tempdir()?;
+    let path = temporary.path().join("ex5240-head.sh");
+    std::fs::write(&path, script)?;
+    let status = std::process::Command::new("sh")
+        .arg("-n")
+        .arg(&path)
+        .status()?;
+    assert!(status.success(), "sh -n accepts the guarded script");
+    Ok(())
 }

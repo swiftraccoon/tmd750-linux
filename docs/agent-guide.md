@@ -155,7 +155,8 @@ Check these before running the installer, or let the installer check them:
    space. Checks that `wget` supports `--post-file` or `--post-data`; the `/p`
    script uses `--post-file` when supported and `--post-data` otherwise. Backs
    up existing p19 files (`/etc/passwd`, `/etc/dropbear`, the unit, the wants
-   link, the drop-in, `armhf.conf`, `ld.so.cache`, `/etc/shadow`) under
+   link, the drop-in, `armhf.conf`, `ld.so.cache`, `/etc/shadow`,
+   `/etc/profile.d/ex5240-head.sh`) under
    `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio and
    records that path in the state. Downloads the bundle into
    `/etc/dropbear/...` through temporary files, sets modes, creates the
@@ -168,8 +169,10 @@ Check these before running the installer, or let the installer check them:
    `/etc/dropbear/authorized_keys` (600, directories 700). Edits only the
    home field of the `root:` line in `/etc/passwd` to `/etc/dropbear/home`,
    writes atomically, and verifies the root line. Copies `/etc/shadow` to p19
-   only if p19 has none. Writes the unit, the wants symlink, the drop-in,
-   `armhf.conf`, and `ld.so.cache`. Restarts Dropbear with `systemctl
+   only if p19 has none. Guards the `ex5240-Head_main` launch in
+   `/etc/profile.d/ex5240-head.sh`, verifies it with `sh -n`, and reads it
+   back. Writes the unit, the wants symlink, the drop-in, `armhf.conf`, and
+   `ld.so.cache`. Restarts Dropbear with `systemctl
    daemon-reload; systemctl restart dropbear.service` so a changed port or host
    key takes effect, checks `is-active`, the host key, and the `MainPID`
    process. The unit sets `KillMode=process`. Removes the dedicated
@@ -443,15 +446,16 @@ tmd750-linux uninstall --radio-ip <radio-ip>
 ```
 
 `uninstall` removes the installed files, unit, drop-in, and wants link,
-restores `/etc/passwd` from the backup, removes optional files if they were
-added, restores the URL if needed, and stops Dropbear last with
-`systemctl --no-block stop` so the SSH session running the cleanup finishes.
-It prints the removed paths, whether the URL was restored, and whether passwd
-was restored, and removes the dedicated `known_hosts` file in the state
-directory when SSH cleanup succeeds. It saves the cleanup state before
-restoring the URL, so a failed URL restore does not lose the cleanup result. On a radio that was already modified before the installer ran, the
-saved passwd is the already-edited file, so root's home stays
-`/etc/dropbear/home`; the pre-install `armhf.conf`, if any, is in the
+restores `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` from the backup,
+removes optional files if they were added, restores the URL if needed, and
+stops Dropbear last with `systemctl --no-block stop` so the SSH session running
+the cleanup finishes. It prints the removed paths, whether the URL was
+restored, and whether passwd was restored, and removes the dedicated
+`known_hosts` file in the state directory when SSH cleanup succeeds. It saves
+the cleanup state before restoring the URL, so a failed URL restore does not
+lose the cleanup result. On a radio that was already modified before the
+installer ran, the saved passwd is the already-edited file, so root's home
+stays `/etc/dropbear/home`; the pre-install `armhf.conf`, if any, is in the
 `/etc/dropbear.backup-*` directory on the radio. The private key stays on the
 computer. `status` and `uninstall` use the recorded key path and SSH port
 unless overridden.
@@ -496,6 +500,15 @@ the command channel by running `tmd750-linux install` (it writes the URL and
 waits) or use a short-lived local server that serves `/x`, `/p`, `/cmd`, and
 `/out` as described in `docs/architecture.md`. Send `__quit__` to end the
 command loop when done.
+
+### Panel keys stop responding or interactive SSH shows panel startup spam
+
+- Check for two panel programs: `ps -ef | grep "[e]x5240-Head_main"`.
+- Check the guard in `/etc/profile.d/ex5240-head.sh` and run
+  `sh -n /etc/profile.d/ex5240-head.sh`.
+- Rerun `tmd750-linux install` with the updated binary to add the guard; it
+  leaves an existing guard alone. Reboot if two instances are already running.
+- Restore the original script from the p19 backup directory if needed.
 
 ### p19 backup
 

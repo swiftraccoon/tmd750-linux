@@ -1138,6 +1138,7 @@ impl InstallSteps<'_> {
         self.install_authorized_keys()?;
         self.install_passwd(&passwd)?;
         self.install_optional_files()?;
+        self.install_head_guard()?;
         self.install_units()?;
         self.start_dropbear()?;
         let target = self.verify_ssh(radio_ip)?;
@@ -1417,6 +1418,49 @@ impl InstallSteps<'_> {
             push_unique(&mut self.state.added_files, overlay::LD_SO_CACHE.to_owned());
         }
         self.save_state()?;
+        Ok(())
+    }
+
+    /// Guard the panel profile so an interactive SSH login does not start a
+    /// second panel program.
+    fn install_head_guard(&mut self) -> Result<()> {
+        self.progress.begin("Guarding the panel profile script");
+        let path = ssh::shell_quote(overlay::HEAD_PROFILE);
+        let exists = self.run_command(&format!(
+            "if [ -f {path} ]; then echo present; else echo missing; fi"
+        ))?;
+        if exists.trim() == "missing" {
+            self.progress.detail(&format!(
+                "{} is not present; skipped",
+                overlay::HEAD_PROFILE
+            ));
+            return Ok(());
+        }
+        let current = self.run_command(&format!("cat {path}"))?;
+        let guarded = overlay::guard_head_profile(&current)?;
+        if guarded == current {
+            self.progress
+                .detail(&format!("{} already has the guard", overlay::HEAD_PROFILE));
+            return Ok(());
+        }
+        self.server
+            .set_file("ex5240-head.sh", guarded.clone().into_bytes());
+        let script = head_profile_script(self.server.base_url());
+        let _output = self.run_command(&script)?;
+        let written = self.run_command(&format!("cat {path}"))?;
+        if written != guarded {
+            return Err(Error::Message(format!(
+                "{} does not match the guarded script after the write",
+                overlay::HEAD_PROFILE
+            )));
+        }
+        push_unique(
+            &mut self.state.installed_files,
+            overlay::HEAD_PROFILE.to_owned(),
+        );
+        self.save_state()?;
+        self.progress
+            .detail(&format!("Guarded {}", overlay::HEAD_PROFILE));
         Ok(())
     }
 
@@ -2333,6 +2377,16 @@ fn uninstall_script(state: &State) -> String {
             overlay::MODE_FILE
         ));
     }
+    if let Some(dir) = &state.p19_backup_dir {
+        let dir = ssh::shell_quote(dir);
+        let profile = ssh::shell_quote(overlay::HEAD_PROFILE);
+        lines.push(format!(
+            "if [ -f {dir}/{} ]; then cp -a {dir}/{} {profile} && chmod {:o} {profile} && echo profile-restored; fi",
+            overlay::HEAD_PROFILE_BACKUP,
+            overlay::HEAD_PROFILE_BACKUP,
+            overlay::MODE_SCRIPT
+        ));
+    }
     lines.push("systemctl daemon-reload 2>/dev/null || true".to_owned());
     lines.push("echo cleanup-complete".to_owned());
     lines.push("systemctl --no-block stop dropbear.service 2>/dev/null || true".to_owned());
@@ -2357,6 +2411,7 @@ fn backup_script_with_root(root: &str, backup_dir: &str) -> String {
         (overlay::DROPIN, "10-dropbear.conf"),
         (overlay::ARMHF_CONF, "armhf.conf"),
         (overlay::LD_SO_CACHE, "ld.so.cache"),
+        (overlay::HEAD_PROFILE, overlay::HEAD_PROFILE_BACKUP),
     ] {
         let quoted = ssh::shell_quote(&format!("{root}{path}"));
         let dest = ssh::shell_quote(&format!("{backup_dir}/{name}"));
@@ -2429,6 +2484,18 @@ test -s {keys} && test -s {parity}",
         overlay::MODE_DIR,
         overlay::MODE_KEY,
         overlay::MODE_KEY
+    )
+}
+
+/// The panel profile install script.
+fn head_profile_script(base: &str) -> String {
+    let profile = ssh::shell_quote(overlay::HEAD_PROFILE);
+    let temp = ssh::shell_quote(&format!("{}.tmd750", overlay::HEAD_PROFILE));
+    format!(
+        "set -e\n\
+wget -q -O {temp} {base}/files/ex5240-head.sh && chmod {:o} {temp} && sh -n {temp} && mv {temp} {profile}\n\
+grep -q '\\[e\\]x5240-Head_main' {profile}",
+        overlay::MODE_SCRIPT
     )
 }
 
@@ -2677,6 +2744,12 @@ mod tests {
             script.contains("cp -a /etc/systemd/system/multi-user.target.wants/dropbear.service /etc/dropbear.backup-test-1/wants-dropbear.service"),
             "the wants symlink is copied to its backup name: {script}"
         );
+        assert!(
+            script.contains(
+                "cp -a /etc/profile.d/ex5240-head.sh /etc/dropbear.backup-test-1/ex5240-head.sh"
+            ),
+            "the panel profile is backed up: {script}"
+        );
     }
 
     #[cfg(unix)]
@@ -2688,6 +2761,8 @@ mod tests {
         fs::create_dir_all(etc.join("dropbear"))?;
         fs::create_dir_all(etc.join("systemd/system/multi-user.target.wants"))?;
         fs::create_dir_all(etc.join("ld.so.conf.d"))?;
+        fs::create_dir_all(etc.join("profile.d"))?;
+        fs::write(etc.join("profile.d/ex5240-head.sh"), "profile")?;
         fs::write(etc.join("passwd"), "passwd")?;
         fs::write(etc.join("shadow"), "shadow")?;
         fs::write(etc.join("systemd/system/dropbear.service"), "unit")?;
@@ -2726,6 +2801,11 @@ mod tests {
             fs::read_link(&wants)?,
             PathBuf::from("/etc/systemd/system/dropbear.service"),
             "the wants symlink keeps its target"
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("ex5240-head.sh"))?,
+            "profile",
+            "the panel profile is backed up"
         );
         Ok(())
     }
@@ -2768,6 +2848,25 @@ mod tests {
 
         let passwd = passwd_script("http://192.168.1.10:8000");
         assert!(passwd.starts_with("set -e\n"), "passwd fails fast");
+
+        let profile = head_profile_script("http://192.168.1.10:8000");
+        assert!(profile.starts_with("set -e\n"), "profile fails fast");
+        assert!(
+            profile.contains("wget -q -O /etc/profile.d/ex5240-head.sh.tmd750 http://192.168.1.10:8000/files/ex5240-head.sh"),
+            "profile is downloaded: {profile}"
+        );
+        assert!(
+            profile.contains("chmod 755 /etc/profile.d/ex5240-head.sh.tmd750"),
+            "profile mode is set: {profile}"
+        );
+        assert!(
+            profile.contains("sh -n /etc/profile.d/ex5240-head.sh.tmd750"),
+            "profile syntax is checked before the move: {profile}"
+        );
+        assert!(
+            profile.contains("grep -q '\\[e\\]x5240-Head_main' /etc/profile.d/ex5240-head.sh"),
+            "the guard is verified: {profile}"
+        );
     }
 
     #[test]
@@ -3713,6 +3812,12 @@ mod tests {
                 "cp -a /etc/dropbear.backup-test/wants-dropbear.service /etc/systemd/system/multi-user.target.wants/dropbear.service"
             ),
             "wants link restore: {script}"
+        );
+        assert!(
+            script.contains(
+                "cp -a /etc/dropbear.backup-test/ex5240-head.sh /etc/profile.d/ex5240-head.sh && chmod 755 /etc/profile.d/ex5240-head.sh"
+            ),
+            "panel profile restore: {script}"
         );
     }
 

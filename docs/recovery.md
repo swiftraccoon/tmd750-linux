@@ -145,7 +145,8 @@ The installer keeps backups in two places:
   does not hold copies of the p19 files.
 - **On the radio:** before writing, the installer saves the existing p19 files
   (`/etc/passwd`, `/etc/shadow`, existing `/etc/dropbear` files, the unit, the
-  wants symlink, the drop-in, `armhf.conf` and `ld.so.cache`) under
+  wants symlink, the drop-in, `armhf.conf`, `ld.so.cache` and
+  `/etc/profile.d/ex5240-head.sh`) under
   `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on p19. The state
   records that path in `p19_backup_dir`. If p19 is reformatted or damaged,
   these copies are lost.
@@ -171,6 +172,31 @@ Only write to the partition you identified as p19.
 
 If p19 is full, remove old `/etc/dropbear.backup-*` directories or unused
 files, then rerun the installer.
+
+## Panel profile guard
+
+The installer wraps the `ex5240-Head_main` launch in
+`/etc/profile.d/ex5240-head.sh` so an interactive SSH login does not start a
+second panel program. The original file is saved in the p19 backup directory
+as `ex5240-head.sh`. To restore it manually:
+
+```sh
+cp -a /etc/dropbear.backup-<timestamp>-<pid>-<counter>/ex5240-head.sh /etc/profile.d/ex5240-head.sh
+chmod 755 /etc/profile.d/ex5240-head.sh
+```
+
+To apply the guard manually when the installer is unavailable, back up the
+script and replace the launch line with:
+
+```sh
+if ! ps -ef | grep -q "[e]x5240-Head_main"; then
+    /usr/bin/ex5240-Head_main -diSTM0 &
+fi
+```
+
+Check the script with `sh -n /etc/profile.d/ex5240-head.sh` and verify that
+`ps -ef | grep "[e]x5240-Head_main"` shows one process. Reboot if two
+instances are already running.
 
 ## Checking p19 with e2fsck
 
@@ -220,15 +246,16 @@ tmd750-linux uninstall
 ```
 
 The uninstaller removes the installed files, unit, drop-in and wants link,
-restores `/etc/passwd` from the saved original, removes `armhf.conf` and the
-files it added (`/etc/shadow`, `ld.so.cache`), restores the original URL from
-the state, and stops Dropbear last. Stopping Dropbear last lets the SSH session
-running the cleanup finish before the service cgroup is stopped. It saves the
-cleanup state before restoring the URL, so a failed URL restore does not lose
-the cleanup result. The command prints the removed paths, the restored URL,
-and whether passwd was restored. Your private key stays on your computer. The
-dedicated `known_hosts` file in the state directory is removed when SSH cleanup
-succeeds, so the next install accepts a new host key.
+restores `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` from the saved
+originals, removes `armhf.conf` and the files it added (`/etc/shadow`,
+`ld.so.cache`), restores the original URL from the state, and stops Dropbear
+last. Stopping Dropbear last lets the SSH session running the cleanup finish
+before the service cgroup is stopped. It saves the cleanup state before
+restoring the URL, so a failed URL restore does not lose the cleanup result.
+The command prints the removed paths, the restored URL, and whether passwd was
+restored. Your private key stays on your computer. The dedicated `known_hosts`
+file in the state directory is removed when SSH cleanup succeeds, so the next
+install accepts a new host key.
 
 On a radio that was already modified before the installer ran, the saved
 `/etc/passwd` is the already-edited file; `uninstall` restores that, so root's
@@ -253,6 +280,8 @@ rm -f /etc/systemd/system/multi-user.target.wants/dropbear.service
 rm -f /etc/systemd/system/wpa_supplicant@wlan0.service.d/10-dropbear.conf
 rm -rf /etc/dropbear
 cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/passwd /etc/passwd
+cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/ex5240-head.sh /etc/profile.d/ex5240-head.sh
+chmod 755 /etc/profile.d/ex5240-head.sh
 rm -f /etc/ld.so.conf.d/armhf.conf
 systemctl daemon-reload
 systemctl --no-block stop dropbear.service
