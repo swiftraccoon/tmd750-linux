@@ -1,6 +1,6 @@
 [package]
 name = "tmd750-linux"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["swiftraccoon"]
 categories = ["command-line-utilities"]
 edition = "2024"
