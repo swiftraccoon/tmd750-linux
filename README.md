@@ -114,7 +114,7 @@ recorded.
 | Date | Radio | Firmware | Host OS | Check | Result |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-26 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status` | Install exited 0 and verified SSH after reboot; status reported SSH ok, Dropbear active, and the original URL restored. |
-| 2026-12-28 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status`, two-session migration | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored. |
+| 2026-12-28 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status`, version 0.2.0 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored. |
 
 The independent USB backup check and the uninstall detail are in
 [Testing](docs/testing.md).

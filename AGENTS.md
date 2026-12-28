@@ -104,7 +104,7 @@ login failed:
   the kenwood workspace for rustfmt and clippy parity.
 - Formatting: `rustfmt.toml` (edition 2024, style edition 2024, width 100,
   field init shorthand).
-- Package and binary: `tmd750-linux`, version `0.1.1`, `publish = false`,
+- Package and binary: `tmd750-linux`, version `0.2.0`, `publish = false`,
   releases are GitHub Releases. License: GPL-2.0-or-later.
 - Compatibility surface: CLI commands, options, and exit codes; configuration
   file keys and defaults; state file format; the p19 layout and installed

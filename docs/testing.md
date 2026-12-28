@@ -15,7 +15,7 @@ and untested behavior.
 | p19 overlay from the repository bundle | host | Pass |
 | Kenwood `panel_update` v1.03 systemd, Dropbear and SSH boot | 1.03 | Pass (75.00 s, podman) |
 | Live `tmd750-linux install`, `status`, `uninstall` cleanup, `restore-url` | 1.03 | Install, status, and `restore-url` passed; uninstall cleanup passed; uninstall URL restore hit an MCP timeout while the radio was restarting (the URL was already original) |
-| Live `tmd750-linux install` and `status`, two-session migration | 1.03 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored |
+| Live `tmd750-linux install` and `status`, version 0.2.0 | 1.03 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored |
 
 The `panel_update` run used this repository's `bundle/` and a synthetic p19
 overlay built from it.
@@ -325,12 +325,12 @@ observed result. Keep independent reads and restores in this document.
 ## Remaining gaps
 
 - **Live runs.** The recorded runs were made on v1.03, at the panel port, with
-  URL 1 of PM Off in use. The first used version 0.1; the second used the
-  two-session migration build. The [Verified on table](../README.md#verified-on)
-  records the install and status; [Current results](#current-results) records
-  the uninstall and `restore-url` details. They confirmed the identity `1.03`
-  and `K,2,1`, the command channel, `wget --post-file` or its fallback, SSH, and
-  that QuickBoot resume preserves the kernel boot ID and uptime, resets PIDs,
+  URL 1 of PM Off in use. The first used version 0.1; the second used version
+  0.2.0. The [Verified on table](../README.md#verified-on) records the install
+  and status; [Current results](#current-results) records the uninstall and
+  `restore-url` details. They confirmed the identity `1.03` and `K,2,1`, the
+  command channel, `wget --post-file` or its fallback, SSH, and that QuickBoot
+  resume preserves the kernel boot ID and uptime, resets PIDs,
   and restarts Dropbear. No live run is recorded for v1.02, for the main unit's
   port, for another profile, or for URL 2.
 - **Which URL the panel downloads.** The main unit hands it URL 1 or 2,

@@ -71,12 +71,12 @@ both versions. On a radio:
 experiments. No live run of the full installer is recorded.
 
 **v1.03.** The [Verified on table](../README.md#verified-on) records live runs
-of version 0.1 and the two-session migration build: `install` (exit 0, with SSH
-verified after reboot) and `status` (SSH ok and Dropbear active). The migration
-run also confirmed that a version 1 state file loads as version 2 and that the
-original URL is restored. [Testing](testing.md#current-results) records the
-`uninstall` cleanup and `restore-url` details. They confirmed the physical
-radio's `1.03` and `K,2,1` identity, the URL write and restore, the `/p` command
+of version 0.1 and version 0.2.0: `install` (exit 0, with SSH verified after
+reboot) and `status` (SSH ok and Dropbear active). The 0.2.0 run also confirmed
+that a version 1 state file loads as version 2 and that the original URL is
+restored. [Testing](testing.md#current-results) records the `uninstall` cleanup
+and `restore-url` details. They confirmed the physical radio's `1.03` and
+`K,2,1` identity, the URL write and restore, the `/p` command
 channel, the p19 files, Dropbear and SSH. The uninstall URL restore hit an MCP
 timeout while the radio was restarting; the URL was already the original.
 
