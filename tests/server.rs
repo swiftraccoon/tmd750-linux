@@ -3,7 +3,6 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
-use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use sha2 as _;

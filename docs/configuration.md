@@ -38,14 +38,14 @@ the resolved config path, state directory and identity.
 | State directory | `state_dir` | `TMD750_LINUX_STATE_DIR` | `--state-dir <PATH>` | platform data directory | Where the state file, backups and known hosts file are stored. |
 | Timeout | `timeout_seconds` | `TMD750_LINUX_TIMEOUT_SECONDS` | `--timeout <SECONDS>` | `120` | How long to wait for the radio's HTTP request and other waits. SSH waits after a reboot or USB read use at least 600 seconds (10 minutes) because QuickBoot shutdown can take several minutes. |
 | Reboot verification | `verify_reboot` | `TMD750_LINUX_VERIFY_REBOOT` | `--no-reboot` (sets false) | `true` | Reboot over SSH and verify the root login and Dropbear restart. The QuickBoot shutdown can take several minutes and does not happen every time; the radio may stay off. Press the power button after the microphone LEDs turn off. The installer prints this instruction and waits at least 600 seconds (10 minutes) for SSH. Use `--no-reboot` to skip the reboot when you will not be at the radio. |
-| Restore URL | `restore_url` | `TMD750_LINUX_RESTORE_URL` | `--keep-url` (sets false) | `true` | Write the original XLX URL back after the install. |
+| Restore URL | `restore_url` | `TMD750_LINUX_RESTORE_URL` | `--keep-url` (sets false) | `true` | Put the original reflector hosts URL back after the install. |
 | Host key mode | `host_key` | `TMD750_LINUX_HOST_KEY` | `--host-key <generate\|bundle>` | `generate` | Generate a unique host key per radio, or keep the bundled host key. |
-| MY callsign | `callsign` | `TMD750_LINUX_CALLSIGN` | `--callsign <CALLSIGN>` | unset; installer default `N0CALL A` | Menu 651 DV Gateway MY Callsign. 1 to 7 uppercase ASCII letters and digits, padded with spaces to seven characters, optionally followed by an eighth-character suffix A-Z except G, I and S. A supplied value replaces the existing value; the default applies when the radio has no valid value. |
-| Gateway callsign | `gateway_callsign` | `TMD750_LINUX_GATEWAY_CALLSIGN` | `--gateway-callsign <CALLSIGN>` | unset; derived from the MY callsign with a different suffix (`N0CALL B` for the default) | Menu 660 Gateway Callsign. 1 to 7 uppercase ASCII letters and digits, padded with spaces to seven characters, followed by an eighth-character suffix A-Z except G, I and S, and a supplied suffix must differ from the MY callsign suffix. A supplied value replaces the existing value; the default applies when the radio has no valid value. |
-| Repeater server | `repeater_server` | `TMD750_LINUX_REPEATER_SERVER` | `--repeater-server <HOST>` | unset; installer default `dstargateway.org` | Menu 661 Gateway RPT Server. A supplied value replaces the existing value; the default applies when the radio has no valid value. |
-| WLAN SSID | `wlan_ssid` | `TMD750_LINUX_WLAN_SSID` | `--wlan-ssid <SSID>` | unset | Menu 711 access point SSID. Alone, updates or enables an existing matching SSID; adding to the first empty slot needs a password for non-open security or `wlan_security` `open`. With `wlan_password` or `wlan_security`, updates the matching SSID or the first empty slot and enables it. |
-| WLAN password | `wlan_password` | `TMD750_LINUX_WLAN_PASSWORD` | `--wlan-password <PASSWORD>` | unset | Menu 711 access point password. Alone, updates the first usable network; with `wlan_ssid`, updates the matching SSID or the first empty slot; enables it. |
-| WLAN security | `wlan_security` | `TMD750_LINUX_WLAN_SECURITY` | `--wlan-security <MODE>` | unset; installer default `wpa2-wpa3` for a new slot | Menu 711 security mode: `wpa2`, `wpa2-wpa3`, `wpa3` or `open`. Alone, updates the first usable network; with `wlan_ssid`, updates the matching SSID or the first empty slot; enables it. The default applies only to a new slot. |
+| MY callsign | `callsign` | `TMD750_LINUX_CALLSIGN` | `--callsign <CALLSIGN>` | unset | Menu 651 DV Gateway MY Callsign; see [Radio settings](#radio-settings). |
+| Gateway callsign | `gateway_callsign` | `TMD750_LINUX_GATEWAY_CALLSIGN` | `--gateway-callsign <CALLSIGN>` | unset | Menu 660 Gateway Callsign; see [Radio settings](#radio-settings). |
+| Repeater server | `repeater_server` | `TMD750_LINUX_REPEATER_SERVER` | `--repeater-server <HOST>` | unset | Menu 661 Gateway RPT Server; see [Radio settings](#radio-settings). |
+| WLAN SSID | `wlan_ssid` | `TMD750_LINUX_WLAN_SSID` | `--wlan-ssid <SSID>` | unset | Name of the Wi-Fi network in Menu 711; see [Wi-Fi network](#wi-fi-network). |
+| WLAN password | `wlan_password` | `TMD750_LINUX_WLAN_PASSWORD` | `--wlan-password <PASSWORD>` | unset | Its password. |
+| WLAN security | `wlan_security` | `TMD750_LINUX_WLAN_SECURITY` | `--wlan-security <MODE>` | unset | Its security: `wpa2`, `wpa2-wpa3`, `wpa3` or `open`. |
 | Verbose output | `verbose` | `TMD750_LINUX_VERBOSE` | `-v`, `--verbose` | `false` | Print HTTP requests (method, path, peer, status) and commands exchanged with the radio. |
 
 Notes:
@@ -91,38 +91,53 @@ Notes:
   lowercase (`generate`/`bundle` and `wpa2`/`wpa2-wpa3`/`wpa3`/`open`). The
   environment variables and `--host-key` and `--wlan-security` accept either
   case.
-- Supplied `callsign`, `gateway_callsign` and `repeater_server` values replace
-  existing valid values on the radio. Defaults fill missing or invalid values.
-  Whitespace-only `callsign`, `gateway_callsign` and `repeater_server` values
-  resolve as unset. Callsigns are 1 to 7 uppercase ASCII letters and digits,
-  padded with spaces to seven characters; the MY callsign may omit the
-  eighth-character suffix, and a suffix must be A-Z except G, I and S. A
-  supplied `gateway_callsign` suffix must differ from the MY callsign suffix;
-  an equal suffix is a blocker.
-  Menu 662 becomes `Global` if unrecognized, Menu 986 becomes `USB (Panel)` if
-  unrecognized, and Menu 664, 710 and 980 are forced to `Auto Update`, `On` and
-  `COM+AF In/Out`.
-- Menu 650 (DV Gateway Mode) accepts `Off`, `Direct Mode` and `Terminal Mode`.
-  `Off` is required; `Direct Mode` and `Terminal Mode` are blockers because
-  programming-mode writes require Off. The installer collects every blocker
-  and prints them together; it writes nothing if any blocker remains.
-- Menu 711 uses an existing enabled, usable network when no WLAN values are
-  supplied. Supplied `wlan_ssid` alone updates or enables an existing matching
-  SSID; adding to the first empty slot needs a password for non-open security
-  or `wlan_security` `open`. Supplied `wlan_password` or `wlan_security` alone
-  updates the first usable network. With no usable network and no credentials,
-  the installer reports a blocker. A full access point list is a blocker only
-  when adding a new network whose SSID is not already present. A non-open
-  network (`wpa2`, `wpa2-wpa3` or `wpa3`) requires a non-empty password; a
-  missing password is a blocker, and an existing non-open network with an empty
-  password is not usable. Whitespace in `wlan_ssid` and `wlan_password` is
-  preserved.
-- `wlan_security` values are `wpa2`, `wpa2-wpa3`, `wpa3` and `open`. The
-  default `wpa2-wpa3` applies only to a new slot; an existing slot keeps its
-  security unless `wlan_security` is supplied.
-- `install --check` reads the radio's settings in programming mode, prints the
-  planned changes and blockers, and exits 0 only when the radio is ready. It
-  writes nothing, but the radio restarts after the programming-mode read.
+- Whitespace-only `callsign`, `gateway_callsign` and `repeater_server` values
+  resolve as unset. Whitespace in `wlan_ssid` and `wlan_password` is preserved.
+
+## Radio settings
+
+`install` sets these in the profile in use. A value that you supply replaces the
+one in the radio; a value that holds nothing valid gets the default. They stay
+in the radio after the install and after `uninstall`.
+
+| Menu | Setting | Value |
+| --- | --- | --- |
+| 651 | DV Gateway MY Callsign | `callsign`, else the one in the radio, else `N0CALL A` |
+| 660 | Gateway Callsign | `gateway_callsign`, else the one in the radio, else the MY callsign with another letter |
+| 661 | Gateway RPT Server | `repeater_server`, else the one in the radio, else `dstargateway.org` |
+| 662 | Gateway Type | The one in the radio, else `Global` |
+| 664 | Reflector Hosts | `Auto Update` |
+| 710 | WLAN | `On` |
+| 711 | Access Point List | See [Wi-Fi network](#wi-fi-network) |
+| 980 | USB Function | `COM+AF In/Out` |
+| 986 | DV Gateway Interface | The one in the radio, else `USB (Panel)` |
+
+A callsign has 1 to 7 letters and digits, spaces up to the seventh place, and a
+letter in the eighth, A to Z except G, I and S: `"N0CALL A"`. The MY callsign
+may omit the letter. The gateway callsign needs one, and another one than the MY
+callsign.
+
+Menu 650 (DV Gateway Mode) must be `Off`; the installer does not change it. This
+and every value that the radio cannot store is a blocker. The installer prints
+all blockers together and writes nothing while there is one.
+
+`install --check` prints the planned changes and the blockers, and exits 0 only
+when there is no blocker. It writes nothing, but the radio starts again.
+
+### Wi-Fi network
+
+Without `wlan_ssid`, `wlan_password` and `wlan_security`, Menu 711 must hold a
+network that the radio joins by itself and that has a password or `open`
+security. Otherwise:
+
+- `wlan_ssid` changes the network with this name, or takes the first empty slot.
+- `wlan_password` or `wlan_security` alone changes the first network that the
+  radio joins by itself.
+- What you do not supply stays as it is; a network in an empty slot gets
+  `wpa2-wpa3`.
+- Every security except `open` needs a password. For `wpa2` it has 8 to 63
+  characters, or is a key of 64 hexadecimal digits.
+- The radio joins the network by itself from then on.
 
 ## Command line flags by command
 
@@ -152,10 +167,10 @@ Global flags, accepted by every command:
 | `--callsign <CALLSIGN>` | Menu 651 MY callsign; replaces the existing value |
 | `--gateway-callsign <CALLSIGN>` | Menu 660 Gateway Callsign; replaces the existing value |
 | `--repeater-server <HOST>` | Menu 661 Gateway RPT Server; replaces the existing value |
-| `--wlan-ssid <SSID>` | Menu 711 SSID to add, update or enable |
-| `--wlan-password <PASSWORD>` | Menu 711 password; alone updates the first usable network |
-| `--wlan-security <MODE>` | Menu 711 security mode: `wpa2`, `wpa2-wpa3`, `wpa3` or `open`; alone updates the first usable network |
-| `--check` | Print planned changes and blockers without writing to the radio; reads settings in programming mode, so the radio restarts; exit 0 only when ready |
+| `--wlan-ssid <SSID>` | Wi-Fi network in Menu 711 to add or change |
+| `--wlan-password <PASSWORD>` | Its password |
+| `--wlan-security <MODE>` | Its security: `wpa2`, `wpa2-wpa3`, `wpa3` or `open` |
+| `--check` | Print the planned changes and blockers and write nothing; the radio starts again; exit 0 only when ready |
 
 `tmd750-linux status` and `tmd750-linux uninstall`:
 
@@ -214,27 +229,29 @@ The default state directory is the platform data directory:
 The state directory holds:
 
 - the `state.json` file, with the radio identity, key path, SSH port, original
-  URL bytes, installed and added file lists, p19 backup directory path,
-  original `/etc/passwd` text and host key fingerprint;
-- the `.d750` backups saved by each MCP write;
+  URL and where the radio keeps it, the temporary URL while the radio may hold
+  it, `other_lists_backup`, `backup_files`, installed and added file lists, p19
+  backup directory path, original `/etc/passwd` text and host key fingerprint;
+- the `backups` directory, with what the radio's memory held before the
+  installer changed it: `before-install-*.d750` and `before-restore-*.d750`;
 - a dedicated `known_hosts` file used by the installer's SSH checks.
 
-The state directory is created with mode 700 on Unix, and `state.json` and its
-temporary file are written with mode 600. The temporary file has a unique name
-and is renamed into place. The p19 file backups are kept on the radio under
-`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in the state
-directory; the state records that path in `p19_backup_dir`.
+The state directory is created with mode 700 on Unix, and `state.json`, its
+temporary file and the backups are written with mode 600. The temporary file has
+a unique name and is renamed into place. The p19 file backups are kept on the
+radio under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in the
+state directory; the state records that path in `p19_backup_dir`.
 
-Keep the state directory private to your user account. It contains the
-original URL bytes, the original `/etc/passwd` text and the paths to your key,
-but no private key material.
+Keep the state directory private to your user account. `before-install-*.d750`
+holds the radio's settings and its Wi-Fi networks with their passwords. The
+directory holds no private key material.
 
 ### SSH key
 
 The default private key is `~/.ssh/tmd750-linux_ed25519` and the public key is
 `~/.ssh/tmd750-linux_ed25519.pub`. The installer creates an ed25519 key if the
-private key is missing and never overwrites an existing key. The public key
-comment is `tmd750-linux`.
+private key is missing and never overwrites an existing key. A generated public
+key has the comment `tmd750-linux`; an existing key keeps its comment.
 
 ## Example configuration file
 
@@ -360,7 +377,7 @@ tmd750-linux install --ssh-port 2222
 The Dropbear unit listens on 2222 and the printed command becomes:
 
 ```sh
-ssh -p 2222 -i ~/.ssh/tmd750-linux_ed25519 root@192.168.1.42
+ssh -i ~/.ssh/tmd750-linux_ed25519 -p 2222 root@192.168.1.42
 ```
 
 Rerun `install --ssh-port 2222` on an existing install to update the unit and
@@ -384,8 +401,8 @@ tmd750-linux install --keep-url
 ```
 
 Useful for debugging the command channel. The radio will contact your
-computer whenever `ircddbgatewayd` starts until you run
-`tmd750-linux restore-url` or restore the URL from the radio menu.
+computer whenever it downloads the reflector list, until you run
+`tmd750-linux restore-url`.
 
 ### Use a custom probe URL
 
@@ -428,36 +445,11 @@ tmd750-linux install \
   --gateway-callsign "N0CALL B" \
   --repeater-server dstargateway.org \
   --wlan-ssid MyNetwork \
-  --wlan-password secret \
+  --wlan-password "my password" \
   --wlan-security wpa2-wpa3
 ```
 
-Supplied `--callsign`, `--gateway-callsign` and `--repeater-server` values
-replace existing valid values on the radio; defaults fill missing or invalid
-values. Callsigns are 1 to 7 uppercase ASCII letters and digits, padded with
-spaces to seven characters; the MY callsign may omit the eighth-character
-suffix, and a suffix must be A-Z except G, I and S. A supplied
-`--gateway-callsign` suffix must differ from the MY callsign suffix. Supplied
-WLAN values update Menu 711:
-`--wlan-ssid` alone updates or enables an existing matching SSID; adding to
-the first empty slot needs a password for non-open security or
-`--wlan-security open`. `--wlan-password` or `--wlan-security` alone updates
-the first usable network. When Menu 711 has no usable network, supply
-`--wlan-ssid` and `--wlan-password` so the installer can add or update a slot
-and enable it. A non-open network (`wpa2`, `wpa2-wpa3` or `wpa3`) requires a
-non-empty password; a missing password is a blocker, and an existing non-open
-network with an empty password is not usable.
-
-### Preview the install without writing
-
-```sh
-tmd750-linux install --check
-```
-
-`--check` reads the radio's settings in programming mode, prints the planned
-changes and every blocker, and exits 0 only when the radio is ready. It does
-not write the URL, settings, or p19 files, but the radio restarts after the
-programming-mode read.
+[Radio settings](#radio-settings) says what each of them replaces.
 
 ### Put settings in the environment
 

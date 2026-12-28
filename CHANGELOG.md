@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `install` stores the settings, the Wi-Fi network and the temporary URL in one
+  programming session, and restores the URL in a second one. Version 0.1.1
+  needed four to six sessions, and the radio starts again after each.
+- `install` loads or generates the SSH key and starts the HTTP server before it
+  looks for the radio.
+- `restore-url` and `uninstall` do not need the radio on USB when the original
+  URL is back already. `status` reads the radio's memory only when it is not.
+- The state file has version 2, which names the profile and the number of the
+  replaced URL. Files of version 1 are read. Version 0.1.1 cannot read a file of
+  version 2.
+- The backups are named `before-install-*.d750` and `before-restore-*.d750`.
+- The `kenwood` submodule is pinned at commit
+  `53406db529f73dcc41e872519683f5dbc8654e74`.
+
+### Fixed
+
+- The temporary URL replaces the one that the radio uses: the selected URL (1 or
+  2) of the profile in use. Version 0.1.1 always replaced URL 1 of PM Off, which
+  has no effect on a radio that uses another one.
+- The URLs of three other host lists of the radio are left alone. Version 0.1.1
+  wrote the temporary URL there too, where it has no effect.
+- A temporary URL that is still in the radio is not taken for the original one.
+  When no state file knows the original, the factory URL counts as it.
+- A version 1 state file that saved a payload as the original URL keeps that
+  payload to restore, and names the backup of the other host lists by file name.
+- When the radio already holds the plan and payload, the saved state no longer
+  names a backup file that was not written.
+
 ## [0.1.1] - 2026-12-27
 
 ### Fixed

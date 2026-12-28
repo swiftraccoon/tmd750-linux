@@ -18,23 +18,27 @@ module owns one responsibility:
 | --- | --- |
 | `cli.rs` | `clap` command and option definitions for `install`, `status`, `uninstall`, `restore-url`, and `config`, plus the global `--config` and `-v`/`--verbose` options. |
 | `config.rs` | `Config`, `ConfigOverrides`, `ResolvedConfig`, and `HostKeyMode`. Loads TOML, applies overrides, resolves defaults and paths, and serializes `to_toml`. |
-| `error.rs` | `Error` and `Result`. `Error` is `#[non_exhaustive]` and wraps I/O, JSON, TOML, radio, USB, transport, SSH key, format, integer parse, command, SSH, key, bundle, state, config, server, and unsupported-radio failures. |
-| `radio.rs` | USB radio discovery (`find`), connection retry while the panel starts (`connect_when_ready`), identification (`identify`), write-target check (`check_write_target`), URL write (`write_url`, `write_url_pages`), URL restore (`restore_url`, `restore_url_pages`), and URL read (`read_url`, `read_url_pages`). Wraps `kenwood-tmd750`. |
-| `url.rs` | Payload construction (`build_payload`), primary page edit (`apply_payload_to_page`), and field extraction (`primary_field`, `copy_field`). Holds the MCP addresses and lengths. |
+| `error.rs` | `Error` and `Result`. `Error` is `#[non_exhaustive]`. A failed call to the radio keeps the message of `kenwood-tmd750`, which says what was written and what to do. |
+| `plan.rs` | `Plan`: the settings and the Wi-Fi network that an install changes, and what blocks it. |
+| `radio.rs` | What the installer does with the radio: `find`, `check`, `prepare`, `restore`, and `read_url`, with at most one programming session each. All but `find` take a radio on any `ControlHost`, so the emulator tests make the same calls. |
+| `url.rs` | Payload construction (`build_payload`) and recognition (`is_payload`), and `UrlSlot`, the profile and the number of a stored URL. |
 | `server.rs` | `RadioServer`: local HTTP server (`start`, `base_url`), endpoint handlers, peer IP capture (`radio_ip`), command queue, long-poll, verbose request logging (`set_verbose`, `request_log`), and `wait_for_radio`, `send_command`, `set_file`, `quit`, `shutdown`. |
 | `shell.rs` | `CommandResult`, the `/p` command-loop script (`command_script`), exit-marker parsing (`parse_exit_marker`), and command execution over the server (`run`, `run_checked`). |
 | `bundle.rs` | Embedded Dropbear bundle (`include_bytes!`), `FILES`, `SYMLINKS`, `MANIFEST`, `verify`, `file`, `checksums`, and `manifest`. |
 | `overlay.rs` | p19 paths and constants, the Dropbear unit, the WPA drop-in, `armhf.conf`, `edit_passwd`, `root_home`, `guard_head_profile`, `authorized_keys`, and `backup_dir`. |
 | `key.rs` | `SshKey` loading and ed25519 generation with the `ssh-key` crate. Never overwrites an existing key. |
 | `ssh.rs` | `SshTarget`, `ssh_command`, `ssh_command_line`, `verify`, `reboot`, `boot_id`, `dropbear_pid`, `host_key_fingerprint`, `wait_for_ssh`, `default_ipv4`, `find_ips_by_mac`, `find_ip_by_mac`, `parse_arp`, `normalize_mac`, and `shell_quote`. |
-| `state.rs` | `State`, `RadioRecord`, `timestamp`, `backup_stamp`, `ensure_dir`, state load/save/validation, and the `State::new`, `reset_for_install`, and `clear_install_fields` methods. |
-| `install.rs` | Orchestration: `install`, `status`, `uninstall`, `restore_url`, the panel profile guard step, their report types, `REBOOT_TIMEOUT`, and the reboot verification helpers (`reboot_timeout`, `reboot_changed`). |
+| `state.rs` | `State`, `RadioRecord`, `UrlRecord`, `timestamp`, `backup_stamp`, `ensure_dir`, `backups_dir`, state load/save/validation, and the `State::begin` and `clear_install_fields` methods. |
+| `install.rs` | Orchestration: `install`, `check`, `status`, `uninstall`, `restore_url`, the panel profile guard step, their report types, `REBOOT_TIMEOUT`, and the reboot verification helpers (`reboot_timeout`, `reboot_changed`). |
 
 The `kenwood` submodule is pinned at commit
-`2689631eae99ef0ca8b2a54fe72213e19ea21096` and supplies the radio protocol and
-firmware crates: `kenwood-tmd750` (USB radio, MCP pages, identity, memory),
-`tmd750-panel` (panel constants and profile guard), `cli-console` (output and
-exit codes), and for tests `tmd750-emu`, `tmd750-fw`, and `kenwood-transport`.
+`53406db529f73dcc41e872519683f5dbc8654e74` and supplies the crates for the
+radio: `kenwood-tmd750` (the radio on USB, its settings and Wi-Fi networks,
+backups), `tmd750-panel` (panel paths, units and profile guard), `cli-console`
+(output and exit codes), and for tests `tmd750-emu` and `tmd750-fw`. Where the
+radio keeps a setting, which values it takes, how a session runs, and when the
+radio is ready again is the library's business; the installer holds no memory
+address.
 
 ## Install state machine
 
@@ -42,7 +46,7 @@ exit codes), and for tests `tmd750-emu`, `tmd750-fw`, and `kenwood-transport`.
 
 ```text
 Preflight
-  -> WriteUrl
+  -> PrepareRadio
   -> WaitForRadio
   -> CommandChannel
   -> InstallOverlay
@@ -52,21 +56,20 @@ Preflight
   -> Done
 ```
 
-- **Preflight.** Find the radio on USB (`UsbRadio::find`, preferring the main
-  unit; `--port` overrides), identify model, firmware, and type, check
-  `is_write_target()` and DV Gateway Mode, read and check the D-STAR callsigns,
-  WLAN, Reflector Hosts, and USB Function settings, select the laptop LAN IPv4
-  address, bind the HTTP server, build and length-check the payload, load or
-  generate the SSH key, and load existing state.
-- **WriteUrl.** Check the write target and DV Gateway Mode before saving a
-  `.d750` backup. The library saves the backup, reads all four URL pages
-  (`0x51900`, `0x51a00`, `0x51b00`, `0x51c00`), saves the primary field at
-  `0x51901` and the three copy fields at `0x51a01`, `0x51b01`, and `0x51c01` as
-  the original values, writes the payload NUL-padded to all four fields with a
-  compare-exchange that verifies each page, and exits MCP. The radio restarts;
-  the installer then waits for the radio to contact the HTTP server. The
-  original URL values are persisted in the state before the radio write and
-  updated from the write report.
+- **Preflight.** What needs no radio: check the bundle, load existing state,
+  select the laptop LAN IPv4 address, load or generate the SSH key, bind the
+  HTTP server, and build and length-check the payload. Then find the radio on
+  USB (`TmD750::find`, preferring the main unit; `--port` overrides) and wait
+  until it answers.
+- **PrepareRadio.** `radio::prepare` makes one call of
+  `TmD750::change_memory_with`. The library enters programming mode, reads the
+  settings and the Wi-Fi networks, and hands them to a closure while the radio
+  waits. The closure makes the `Plan`; a blocker ends the session with nothing
+  written. Otherwise it stores the networks, the settings, and the payload in
+  that copy of the memory, and saves the state with the original URL. Then the
+  library saves what it read as a `.d750` backup, writes the changed pages,
+  verifies them, and ends the session. The radio starts again. If the call fails
+  before anything was written, the earlier state file comes back.
 - **WaitForRadio.** The server records the peer address of the first `/x` or
   `/p` request as the radio IP. The wait is bounded by `timeout_seconds`
   (default 120). On timeout the installer attempts a best-effort URL restore,
@@ -99,9 +102,10 @@ Preflight
   `ssh -i <key> root@<host> 'id; uname -a'` and expect `uid=0(root)`, record the
   verified IPv4 address in the state, capture the host key fingerprint, and
   send `__quit__` to end the command loop.
-- **RestoreUrl.** Write the original primary page bytes and the three original
-  copy strings from the state via MCP, read back, and compare. Skipped when
-  `restore_url` is false or `--keep-url` is set.
+- **RestoreUrl.** `radio::restore` writes the original URL to the profile and
+  the number that the state names, in one programming session with a backup of
+  its own, and drops the payload from the state. Skipped when `restore_url` is
+  false or `--keep-url` is set.
 - **VerifyReboot.** Unless `verify_reboot` is false or `--no-reboot` is set,
   wait for SSH on the verified target, read the Dropbear main PID with
   `systemctl show -p MainPID --value dropbear.service`, run `systemctl reboot`,
@@ -124,8 +128,10 @@ Preflight
 
 Failure handling:
 
-- Any failure after the URL write attempts a best-effort URL restore. The
-  state is saved after each mutating step and in the restore failure branch.
+- Any failure after PrepareRadio attempts a best-effort URL restore. The
+  state is saved after each mutating step.
+- When PrepareRadio itself fails after a write, the radio is left alone, and the
+  installer names `restore-url`.
 - The state and backups are kept; the error and the state and backup paths are
   printed.
 - Rerunning `install` is idempotent: it restarts Dropbear, updates the bundle,
@@ -133,33 +139,49 @@ Failure handling:
   state and backups, and never overwrites the private key. For `status` and
   `uninstall`, an explicit `--radio-ip` takes precedence over the recorded
   state IP; `install` also tries it as an SSH candidate.
-- `restore-url` writes the state's original page bytes and copies via MCP.
-- `status` reads the identity and URL field, compares the URL with the state,
-  checks the key, tries SSH, and reports the Dropbear service state
-  (`active`, `inactive`, `failed`, `activating`, and so on) when reachable. It
-  uses the recorded key path and SSH port unless overridden, falls back to the
-  ARP table by the recorded MAC when no IP is known, and exits 0 only when the
-  radio is found and SSH succeeds.
+- `restore-url` is the RestoreUrl phase alone. When the state names no payload,
+  it says so and does not look for the radio.
+- `status` finds the radio, says whether the original URL is back, checks the
+  key, tries SSH, and reports the Dropbear service state (`active`, `inactive`,
+  `failed`, `activating`, and so on) when reachable. It reads the radio's memory
+  only when the state names a payload. It uses the recorded key path and SSH
+  port unless overridden, falls back to the ARP table by the recorded MAC when
+  no IP is known, and exits 0 only when the radio is found and SSH succeeds.
 - `uninstall` removes the installed files, unit, drop-in, and wants link
   (restoring a prior wants link from the p19 backup), restores `/etc/passwd`
   from the backup, removes `/etc/shadow` and `/etc/ld.so.cache` if the install
-  added them (otherwise restores them from the p19 backup), restores the URL if
-  needed, and stops Dropbear last with `systemctl --no-block stop`. It saves the
-  cleanup state before restoring the URL, removes the dedicated `known_hosts`
-  file when SSH cleanup succeeds, restores the URL, and prints the removed
-  paths and passwd result. The private key stays.
+  added them (otherwise restores them from the p19 backup), and stops Dropbear
+  last with `systemctl --no-block stop`. It saves the cleanup state, removes the
+  dedicated `known_hosts` file when SSH cleanup succeeds, restores the URL when
+  the state names a payload, and prints the removed paths and passwd result. It
+  finds the radio on USB first, but only when the URL has to be restored. The
+  private key stays.
 
-## URL payload and MCP layout
+## Programming sessions
 
-Constants in `url.rs`:
+The radio starts again after every session, and it can stop answering during one
+while WLAN is on. So a command starts no session that it does not need:
 
-| Constant | Value | Meaning |
-| --- | --- | --- |
-| `PRIMARY_PAGE_ADDRESS` | `0x51900` | MCP page holding the primary URL field |
-| `PRIMARY_PAGE_LEN` | `256` | Page length |
-| `URL_FIELD_OFFSET` | `1` | Field starts at byte 1 of the page |
-| `URL_FIELD_LEN` | `96` | Maximum field length |
-| `COPY_PAGE_ADDRESSES` | `[0x51a00, 0x51b00, 0x51c00]` | Pages holding the three copies |
+| Command | Sessions |
+| --- | --- |
+| `install` | 2; 1 with `--keep-url` |
+| `install --check` | 1 |
+| `restore-url`, `uninstall`, `status` | 1 when the state names a payload, else 0 |
+
+## URL payload
+
+`UrlSlot` names one of the twelve reflector hosts URLs that the radio stores:
+URL 1 or 2 of one of its six profiles. `UrlSlot::in_use` gives the one that the
+main unit hands to the panel: the number that `ReflectorHostsUrlSelect` holds in
+the profile in use. The installer changes this one only. The radio's memory has
+URLs of three other host lists behind it (`0x51a00`, `0x51b00`, and `0x51c00`),
+which look the same; the main unit does not hand them to the panel, so a payload
+there does nothing. Both were tried with the main unit's firmware 1.02 and 1.03
+in the emulator, with URL 1 of PM Off and URL 2 of PM1 in use.
+
+The original URL in the state is what the radio held before the install. When
+the radio holds a payload already, it is the original URL of the state file for
+the same slot, or else the factory URL of the library.
 
 The payload is:
 
@@ -171,10 +193,8 @@ The probe URL must start with `http://` or `https://` and is shell-quoted with
 single quotes, with embedded apostrophes escaped. The default probe URL is
 `http://<laptop-ip>:<http-port>/x`, served by the tool. `--probe-url` supplies
 a short trusted HTTPS URL when needed. The payload must be at most 96 printable
-ASCII bytes including the quotes. It is written NUL-padded to the primary field
-at `0x51901` and to the three copies at `0x51a01`, `0x51b01`, and `0x51c01`.
-The original bytes and copy strings are saved in the state before the radio
-write and restored after the install.
+ASCII bytes including the quotes. The library stores such a text only with
+`Change::allow_shell_commands`.
 
 The radio's panel program `ex5240-Head_main` passes the URL to `curl` unquoted,
 and `ircddbgatewayd` runs as root and builds `wget -q -O <temp> <URL>` through
@@ -213,8 +233,8 @@ bounded timeout so a stalled client cannot block it.
 ## p19 layout
 
 p19 (`work2`, 50 MiB ext4, mounted at `/mnt`, overlay upperdir `/mnt/upper`)
-is not written by the v1.03 updater. On the radio, the installer persists only
-p19 and the MCP URL field. The p19 layout:
+is not written by the v1.03 updater. On the radio, the installer writes only p19
+and settings of the main unit. The p19 layout:
 
 | Path on `/etc` (p19 upper) | Mode | Purpose |
 | --- | --- | --- |
@@ -322,23 +342,24 @@ image and no firmware key.
 
 ## State and backups
 
-`State` (version 1) is stored as JSON in the state directory:
+`State` (version 2) is stored as JSON in the state directory:
 
 - `installed_at`, `radio` (`RadioRecord`: model, firmware, radio type, IP,
   MAC), `key_path`, `ssh_port`, `public_key`,
-- `original_primary_field`, `original_copies` (the original URL bytes and
-  strings), `injected_payload`,
-- `backup_files`, `installed_files`, `p19_backup_dir`, `original_passwd`,
-  `added_files`, `host_key_fingerprint`.
+- `url` (`UrlRecord`): `profile` and `number` say where the radio keeps the URL,
+  `original` is the URL from before the install, and `payload` is the temporary
+  one, `null` once the original is back,
+- `other_lists_backup`, `backup_files`, `installed_files`, `p19_backup_dir`,
+  `original_passwd`, `added_files`, `host_key_fingerprint`.
 
 `State::path` resolves the state file under the state directory;
 `State::save` validates and writes it through a unique temporary file with
 mode 600 on Unix; `State::load` checks the version before the full shape and
-validates the loaded fields. The state directory is created with mode 700 on
-Unix. The state is saved after each mutating install step and in the restore
-failure branch. `state::timestamp` produces a filename-safe UTC timestamp;
-`state::backup_stamp` adds the process ID and a counter so concurrent or
-same-second runs do not share a backup name. The state directory holds
+validates the loaded fields. It reads a file of version 1 as URL 1 of PM Off.
+The state directory is created with mode 700 on Unix. The state is saved after
+each mutating install step. `state::timestamp` produces a filename-safe UTC
+timestamp; `state::backup_stamp` adds the process ID and a counter so concurrent
+or same-second runs do not share a backup name. The state directory holds
 `state.json` and the dedicated `known_hosts` used by SSH verification; the
 `backups/` subdirectory holds the `.d750` backups. The p19 file backups live
 only on the radio under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`;
@@ -347,23 +368,22 @@ the state records that path in `p19_backup_dir`.
 ## Tests
 
 - Unit tests live beside the modules in `src/` (`bundle`, `cli`, `config`,
-  `error`, `install`, `key`, `main`, `overlay`, `radio`, `server`, `shell`,
-  `ssh`, `state`, `url`).
+  `error`, `install`, `key`, `main`, `overlay`, `plan`, `radio`, `server`,
+  `shell`, `ssh`, `state`, `url`).
 - Integration tests in `tests/`: `cli.rs` (command line, config commands, help,
-  exit codes), `url.rs` (payload and page bytes), `overlay.rs` (passwd edit,
-  panel profile guard, unit, drop-in, paths, modes), `server.rs` (HTTP
-  endpoints, command queue, and shell helpers), `emulator.rs` (`#[ignore]`,
-  firmware: URL page write, read-back, and restore on v1.02 and v1.03, and the
-  installer radio flow on v1.02 and v1.03), and `systemd.rs` (`#[ignore]`, p19
-  overlay from the repository bundle and the v1.03 root filesystem check). The
-  full v1.03 systemd, Dropbear and SSH boot is the kenwood `panel_update` test.
+  exit codes, no radio when the URL is back), `url.rs` (payload), `overlay.rs`
+  (passwd edit, panel profile guard, unit, drop-in, paths, modes), `server.rs`
+  (HTTP endpoints, command queue, and shell helpers), `emulator.rs`
+  (`#[ignore]`, `check`, `prepare`, `restore`, and `read_url` with the main
+  unit's firmware 1.02 and 1.03), and `systemd.rs` (`#[ignore]`, p19 overlay
+  from the repository bundle and the v1.03 root filesystem check). The full
+  v1.03 systemd, Dropbear and SSH boot is the kenwood `panel_update` test.
 - The kenwood `panel_update` test boots v1.03 systemd with a p19 upper tree,
   starts Dropbear through the WLAN restart, and verifies a real SSH key login.
   It accepts `TMD750_V102_RELEASE`, `TMD750_V103_ZIP`,
   `TMD750_DROPBEAR_BUNDLE`, `TMD750_P19_IMAGE`, and `TMD750_SSH_KEY`. The
   repository's `bundle/` mirrors `/etc/dropbear` so the test can consume it
-  directly. `tests/emulator.rs` and `tests/systemd.rs` read
-  `TMD750_V103_KEY` and `TMD750_V103_PREFIX_MASK` for the v1.03 archive.
+  directly.
 
 See `docs/testing.md` for commands, environment variables, and the live
 verification checklist.

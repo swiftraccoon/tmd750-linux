@@ -37,8 +37,8 @@ Properties:
   `ircddbgatewayd` forever.
 - **Only active while the temporary URL is set.** After the URL restore and
   restart, the radio no longer contacts your computer. If you use
-  `--keep-url`, the radio contacts your computer whenever `ircddbgatewayd`
-  starts until you run `restore-url`.
+  `--keep-url`, the radio contacts your computer whenever it downloads the
+  reflector list, until you run `restore-url`.
 - **Server contents.** The installer's HTTP server serves the XLX host file,
   the command loop, the bundle, the manifest, the public key, and the generated
   `dropbear.service`, `10-dropbear.conf`, `armhf.conf`, `passwd` and
@@ -48,16 +48,13 @@ Properties:
 
 ## The temporary URL
 
-The installer saves the radio's original XLX reflector hosts URL, writes the
-temporary payload into the primary field and the three copies, and restores
-the original bytes after SSH works. The original bytes are kept in the state
-file and in the `.d750` backup.
+The installer saves the radio's original reflector hosts URL, writes the
+temporary payload in its place, and restores the original after SSH works. The
+original URL is kept in the state file and in the `.d750` backup.
 
 While the temporary URL is in place, the radio runs the commands served by
 your computer. If the install is interrupted, the radio may keep contacting
-your computer until you run `tmd750-linux restore-url` or restore the URL from
-the radio menu. The URL field is 96 printable ASCII bytes; the installer
-checks the payload length before writing.
+your computer until you run `tmd750-linux restore-url`.
 
 ## The SSH key
 
@@ -122,18 +119,20 @@ Recommendations:
 The state directory (by default the platform data directory) contains:
 
 - the `state.json` file with the radio identity, key path, SSH port, public
-  key, original URL bytes, injected payload, installed and added file lists,
-  backup file list, p19 backup directory path, original `/etc/passwd` text and
-  host key fingerprint;
-- the `.d750` backups saved by each MCP write;
+  key, original and temporary URL, `other_lists_backup`, `backup_files`,
+  installed and added file lists, p19 backup directory path, original
+  `/etc/passwd` text and host key fingerprint;
+- `.d750` backups of the radio's settings from before each write.
+  `before-install-*.d750` also holds the Wi-Fi networks of the radio with their
+  passwords;
 - a dedicated `known_hosts` file.
 
-The state directory is created with mode 700 on Unix, and `state.json` and its
-unique temporary file are written with mode 600. The p19 file backups are kept
-on the radio under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in
-the state directory. The default key path is outside the state directory. Keep
-the state directory private to your user account; it contains the original URL
-bytes, the original `/etc/passwd` text and paths.
+The state directory is created with mode 700 on Unix, and `state.json`, its
+unique temporary file and the backups are written with mode 600. The p19 file
+backups are kept on the radio under
+`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in the state directory.
+The default key path is outside the state directory. Keep the state directory
+private to your user account, and do not share a backup.
 
 ## No firmware or keys in the repository
 
@@ -141,9 +140,9 @@ The repository contains no Kenwood firmware image and no firmware key. The
 `bundle/` directory holds third-party open-source binaries and a test host key
 only: Debian armhf Dropbear 2022.83, libxcrypt 4.4.33, libtomcrypt 1.18.2,
 libtommath 1.2.0, GMP 6.2.1, zlib 1.3.2 and glibc 2.37. Their sizes, SHA-256
-hashes, versions and licenses are recorded in `bundle/manifest.json`, and the
-license texts are in `bundle/LICENSES/`. The binary embeds the bundle and
-verifies the hashes.
+hashes, modes and licenses are recorded in `bundle/manifest.json` with the
+Dropbear version, and the license texts are in `bundle/LICENSES/`. The binary
+embeds the bundle and verifies the hashes.
 
 The `kenwood` submodule contains source code only. The firmware files used by
 the ignored emulator tests are kept outside the repository and supplied

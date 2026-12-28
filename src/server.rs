@@ -832,6 +832,8 @@ mod tests {
         server.set_verbose(true);
         let (status, _) = http_get(port, "/x");
         assert_eq!(status, 200, "/x must return 200");
+        // A request is logged after its answer, so a next one could be logged first.
+        let _first = wait_for_request_log(&server, 1);
         let (status, _) = http_get(port, "/missing");
         assert_eq!(status, 404, "unknown paths must return 404");
         let log = wait_for_request_log(&server, 2);

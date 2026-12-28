@@ -53,16 +53,12 @@ cargo run --locked --manifest-path .rust-reference/tools/reference-maintenance/C
 ```
 
 The ignored tests need firmware files and are documented in `docs/testing.md`.
-Run them when changing the URL write, the bundle, the overlay, or the HTTP
-command channel:
+Run them when changing what the installer does with the radio, the bundle, the
+overlay, or the HTTP command channel:
 
 ```sh
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
-  cargo test --release --features emulator --test emulator -- --ignored
-
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_V103_KEY=<hex> TMD750_V103_PREFIX_MASK=<hex> \
+TMD750_V103_DECK=/path/to/deck.bin \
   cargo test --release --features emulator --test emulator -- --ignored
 
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
@@ -151,8 +147,8 @@ is a kenwood repository change that must be committed there and pinned here.
 
 1. Replace the files under `bundle/` (Dropbear, `lib/*`, symlinks, and the
    test host key if needed).
-2. Update `bundle/manifest.json` with names, sizes, SHA-256, versions, and
-   licenses.
+2. Update `bundle/manifest.json` with names, sizes, SHA-256, modes, licenses,
+   and the Dropbear version.
 3. Update `bundle/LICENSES/` for any changed third-party component.
 4. Run `cargo test` (the bundle tests verify the embedded files and hashes).
 5. Run the ignored `systemd` test, then the kenwood `panel_update` test with

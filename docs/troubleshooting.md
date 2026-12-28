@@ -13,13 +13,15 @@ If you need to undo a change or recover the radio without SSH, see
 tmd750-linux status
 ```
 
-`status` identifies the radio over USB, reads the XLX URL field and compares
-it with the original, checks your key, tries SSH, and reports the Dropbear
-service state (`active`, `inactive`, `failed`, `activating` or another
-systemd state) when reachable. It needs the radio connected by USB and, for
-the SSH checks, on the network. It uses the key path and SSH port recorded in
-the state file unless you override them. It exits 0 only when the radio is
-found and SSH succeeds; otherwise it prints the report and exits 1.
+`status` finds the radio on USB, says whether the original reflector hosts URL
+is back, checks your key, tries SSH, and reports the Dropbear service state
+(`active`, `inactive`, `failed`, `activating` or another systemd state) when
+reachable. It needs the radio connected by USB and, for the SSH checks, on the
+network. It uses the key path and SSH port recorded in the state file unless you
+override them. It exits 0 only when the radio is found and SSH succeeds;
+otherwise it prints the report and exits 1. While the state file says that the
+temporary URL may still be in the radio, `status` reads the radio's memory, and
+the radio starts again.
 
 To preview what the installer would change without writing to the radio:
 
@@ -27,9 +29,8 @@ To preview what the installer would change without writing to the radio:
 tmd750-linux install --check
 ```
 
-It reads the radio's settings in programming mode, prints the planned changes
-and every blocker, and exits 0 only when the radio is ready. It writes nothing,
-but the radio restarts after the programming-mode read.
+It prints the planned changes and every blocker, and exits 0 only when the radio
+is ready. It writes nothing, but the radio starts again.
 
 ## The radio is not found on USB
 
@@ -55,28 +56,46 @@ find the radio.
 - **Panel port only.** See [Panel port only](#panel-port-only).
 - **USB hub or extension cable.** Connect the radio directly to the computer.
 
+## The radio stops answering
+
+**Symptom:** While the radio's memory is read, the installer ends with an error
+that says `turn the radio off and on`. Some minutes later the radio may switch
+itself off.
+
+**Fix:** Turn the radio off and on. Turn WLAN off (Menu 710) and run the command
+again; `install` turns WLAN on. While the error says `nothing was changed`,
+nothing was written to the radio. If the installer had stored the temporary URL
+before, run `tmd750-linux restore-url` instead.
+
+**Cause:** Not known. It was seen in 2 of 27 reads while WLAN was on, and in
+none of about 175 while it was off.
+
+## The installer reports blockers
+
+**Symptom:** The installer says that the radio is not ready for install, and
+lists why. Nothing was written.
+
+**Fixes:**
+
+- **Menu 650 (DV Gateway Mode) is not `Off`.** Set it to `Off` at the radio.
+- **Menu 711 (WLAN) has no usable access point, or its network needs a
+  password.** Supply `--wlan-ssid` and `--wlan-password`, or set up a network at
+  the radio. See [Wi-Fi network](configuration.md#wi-fi-network).
+- **The access point list is full.** Clear a slot in Menu 711.
+- **A callsign, password or server is refused.**
+  [Radio settings](configuration.md#radio-settings) says what the radio takes.
+- **The firmware is not supported.** See
+  [Unsupported firmware](#unsupported-firmware).
+
+Then run `tmd750-linux install` again.
+
 ## Wi-Fi is not associated or the password is stale
 
-**Symptom:** The installer reports a Menu 711 blocker, or it writes the URL
-and then times out waiting for the radio to contact your computer.
+**Symptom:** The installer writes the URL and then times out waiting for the
+radio to contact your computer.
 
 **Causes and fixes:**
 
-- Run `tmd750-linux install --check` to see the planned WLAN changes and
-  blockers; it reads settings in programming mode, so the radio restarts.
-- The installer forces WLAN on in Menu 710 and uses an existing enabled, usable
-  network in Menu 711 when you supply no WLAN values. `--wlan-ssid` alone
-  updates or enables an existing matching SSID; adding to the first empty slot
-  needs a password for non-open security or `--wlan-security open`.
-  `--wlan-password` or `--wlan-security` alone updates the first usable
-  network. The `wlan_security` default `wpa2-wpa3` applies only to a new slot.
-- If Menu 711 has no usable network and you supply no credentials, the
-  installer reports a blocker and writes nothing. A full access point list is a
-  blocker only when adding a new network whose SSID is not already present.
-  A non-open network (`wpa2`, `wpa2-wpa3` or `wpa3`) requires a non-empty
-  password; a missing password is a blocker, and an existing non-open network
-  with an empty password is not usable. Clear a slot in Menu 711 or supply
-  credentials.
 - Open Menu 710 and confirm WLAN is On. Open Menu 711 and confirm the radio is
   connected to the same Wi-Fi network as your computer. Re-enter the Wi-Fi
   password if it may have changed.
@@ -129,79 +148,24 @@ installer chose an address the radio cannot reach.
    computer are on the same LAN. A stale Wi-Fi password is a known cause;
    supply fresh credentials with `--wlan-ssid` and `--wlan-password`.
 2. Check your firewall and the laptop IP address as described above.
-3. Check that DV Gateway Mode (Menu 650) is off.
-4. Run `tmd750-linux install --check` to confirm the D-STAR and USB settings
-   are ready. The installer fills in missing or invalid values for Menu 651,
-   660, 661, 662 and 986, forces Menu 664 to `Auto Update`, Menu 710 to `On`
-   and Menu 980 to `COM+AF In/Out`, and preserves other valid values.
-5. Power-cycle the radio and rerun `tmd750-linux install`.
-6. Try a fixed HTTP port with `--http-port 8080` and allow it in the firewall.
-7. If the radio's firmware or network requires HTTPS for the first URL, pass a
+3. Power-cycle the radio and rerun `tmd750-linux install`.
+4. Try a fixed HTTP port with `--http-port 8080` and allow it in the firewall.
+5. If the radio's firmware or network requires HTTPS for the first URL, pass a
    short trusted HTTPS URL with `--probe-url`. It must start with `http://` or
    `https://`, and the whole payload must stay at most 96 bytes.
 
 On timeout the installer restores the original URL as a best effort. If the
 restore also fails, run `tmd750-linux restore-url` while the radio is on USB.
 
-## DV Gateway Mode is on
-
-**Symptom:** The installer reports a Menu 650 blocker and writes nothing.
-
-**Fix:** Set DV Gateway Mode to `Off` in Menu 650, then rerun
-`tmd750-linux install`. The radio refuses programming-mode writes in
-`Direct Mode` and `Terminal Mode`. `install --check` reports this blocker
-without writing; the radio restarts after the programming-mode read.
-
-## D-STAR or WLAN settings are not ready
-
-**Symptom:** The installer reports blockers before writing the URL, or the
-radio never contacts the laptop.
-
-**Causes and fixes:**
-
-- **Menu 650 DV Gateway Mode is `Direct Mode` or `Terminal Mode`.** Set it to
-  `Off`. Both are blockers because programming-mode writes require Off.
-- **Menu 711 has no usable network and no credentials were supplied.** An
-  existing non-open network with an empty password is not usable. Supply
-  `--wlan-ssid` and `--wlan-password` (and optionally `--wlan-security`), or
-  configure a network in Menu 711.
-- **Menu 711 access point list is full.** This is a blocker only when adding a
-  new network whose SSID is not already present. Clear a slot in Menu 711,
-  then rerun the installer.
-- **A D-STAR or USB setting is missing or invalid.** The installer fills in
-  Menu 651 `N0CALL A`, Menu 660 `N0CALL B` (derived from the MY callsign with
-  a different suffix), Menu 661 `dstargateway.org`, Menu 662 `Global` and Menu
-  986 `USB (Panel)`, forces Menu 664 to `Auto Update`, Menu 710 to `On` and
-  Menu 980 to `COM+AF In/Out`, and preserves other valid values. Supplied
-  `--callsign`, `--gateway-callsign` and `--repeater-server` values replace
-  existing valid values. Callsigns are 1 to 7 uppercase ASCII letters and
-  digits, padded with spaces to seven characters; the MY callsign may omit the
-  eighth-character suffix, and a suffix must be A-Z except G, I and S. A
-  supplied gateway callsign suffix must differ from the MY callsign suffix; an
-  equal suffix is a blocker. WLAN values update Menu 711 as described above.
-- Run `tmd750-linux install --check` to see the planned changes and every
-  blocker together. The installer writes nothing if any blocker remains; the
-  radio restarts after the programming-mode read.
-- After fixing the blocker, rerun `tmd750-linux install`.
-
 ## Unsupported firmware
 
-**Symptom:** The installer prints the radio identity and says the firmware is
-not a supported write target.
+**Symptom:** The installer prints the radio identity and says that an install
+does not support it.
 
-**Causes and fixes:**
-
-- The installer supports firmware 1.02 and 1.03. Check the version printed in
-  the identity line and compare it with [Firmware](firmware.md).
-- The firmware string must match a write target known to the bundled
-  `kenwood-tmd750` crate. Firmware 1.02 and 1.03 with type `K,2,1` are
-  admitted. The emulator URL write, read-back and restore tests and the
-  installer radio-flow tests pass on v1.02 and v1.03.
-- The live v1.03 installer and status checks passed; v1.02 live verification
-  is pending. If your radio reports another string (for example the deck
-  version `1.01`), the installer prints the observed identity so it can be
-  reported and added to `WRITE_TARGETS`.
-- Update the radio to a supported firmware version and retry.
+**Fix:** The installer supports firmware 1.02 and 1.03 with type `K,2,1`.
+Compare that with the identity line and with [Firmware](firmware.md), and update
+the radio. If your radio reports another version or type after an update, please
+report the identity line.
 
 ## p19 is not mounted or is full
 
@@ -353,8 +317,8 @@ or power cycle.
 
 ## The URL was not restored
 
-**Symptom:** The radio's XLX reflector hosts URL still points at your
-computer, or the installer reports that the restore failed.
+**Symptom:** The radio's reflector hosts URL still points at your computer, or
+the installer reports that the restore failed.
 
 **Fix:** Connect the radio by USB and run:
 
@@ -362,11 +326,8 @@ computer, or the installer reports that the restore failed.
 tmd750-linux restore-url
 ```
 
-This writes the original primary page bytes and the three copies from the
-state file back to the radio and reads them back. If the state file is
-missing, restore the URL manually from the radio menu or from a `.d750`
-backup; see [Recovery](recovery.md#restore-the-xlx-url). The p19 file backups
-are on the radio under `/etc/dropbear.backup-*`, not in the state directory.
+If the state file is missing, see
+[Recovery](recovery.md#restore-the-reflector-hosts-url).
 
 ## The radio IP address changed
 
@@ -399,11 +360,10 @@ device after a reboot or a DHCP lease change.
 
 **Symptom:** Only the panel USB-C port is reachable.
 
-**Fix:** The installer supports the panel port. It may take a moment to
-settle and can re-enumerate during the write. Connect directly without a hub,
-wait a few seconds after plugging in, and pass `--port` if the automatic
-choice picks the wrong device. The main unit port is preferred when both are
-available.
+**Fix:** The installer supports the panel port. It takes some seconds longer to
+settle there after each start of the radio. Connect directly without a hub, and
+pass `--port` if the automatic choice picks the wrong device. The main unit port
+is preferred when both are available.
 
 ## Windows notes
 

@@ -38,10 +38,11 @@ This directory holds the user, operator and contributor documentation for
 - "p19" means the radio's persistent 50 MiB ext4 partition, mounted at `/mnt`
   with the `/etc` overlay upper directory at `/mnt/upper`.
 - "MCP" means the radio's memory control protocol used over USB to read and
-  write settings pages.
+  write settings pages. The radio does not receive during such a programming
+  session, and starts again after it.
 
 ## Related files
 
 - [bundle/manifest.json](../bundle/manifest.json): bundle file names, sizes,
-  SHA-256 hashes, versions and licenses.
+  SHA-256 hashes, modes, licenses, and the Dropbear version.
 - [LICENSE](../LICENSE): GPL-2.0-or-later.

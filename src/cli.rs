@@ -360,15 +360,15 @@ pub async fn run(cli: Cli) -> Result<Exit> {
         Action::Install(args) => {
             let resolved = resolve(config.as_deref(), args.overrides(verbose), EnvScope::All)?;
             if args.check {
-                let report = install::check(&resolved).await?;
-                if report.ready {
+                let plan = install::check(&resolved).await?;
+                if plan.is_ready() {
                     aprintln!("Ready to install.");
                     Ok(Exit::Success)
                 } else {
                     Ok(Exit::Failure)
                 }
             } else {
-                let report = Box::pin(install(&resolved)).await?;
+                let report = install(&resolved).await?;
                 if resolved.verify_reboot && !report.verified_reboot {
                     Ok(Exit::Failure)
                 } else {

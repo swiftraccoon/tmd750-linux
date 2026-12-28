@@ -13,61 +13,30 @@ without quoting it, and `ircddbgatewayd` also builds `wget -q -O <temp> <URL>`
 and runs it through `/bin/sh -c` without quoting the URL. A URL that contains a
 semicolon therefore runs extra shell commands as root.
 
-The installer writes a temporary URL into the radio's "Reflector Hosts URL"
-setting. The URL points at a tiny HTTP server on your computer. When the radio
+The installer puts a temporary URL in the place of the radio's reflector hosts
+URL. It points at a tiny HTTP server on your computer. When the radio
 restarts, the panel program downloads from that URL, runs the extra commands
 after the semicolon, and opens a root command channel back to your computer.
 The installer uses that channel to install an SSH server and your public key
 on the radio's persistent p19 partition. Then it puts the original URL back.
 
-The panel program only fetches the URL when the D-STAR and WLAN settings are
-ready. The installer reads Menu 650 (DV Gateway Mode), Menu 651 (MY callsign),
-Menu 660 (Gateway Callsign), Menu 661 (Gateway RPT Server), Menu 662 (Gateway
-Type), Menu 664 (Reflector Hosts), Menu 710 (WLAN), Menu 711 (Access Point
-List), Menu 980 (USB Function) and Menu 986 (DV Gateway Interface). It
-preserves other valid values where no value is supplied and fills in missing
-or invalid values with defaults or with values from the configuration, CLI
-flags or environment. Supplied `callsign`, `gateway_callsign` and `repeater_server`
-values replace existing valid values. Callsigns are 1 to 7 uppercase ASCII
-letters and digits, padded with spaces to seven characters; the MY callsign may
-omit the eighth-character suffix, and a suffix must be A-Z except G, I and S. A
-supplied gateway callsign suffix must differ from the MY callsign suffix. Menu
-651 defaults to
-`N0CALL A`, Menu 660 is derived from the MY callsign with a different suffix
-(`N0CALL B` for the default), Menu 661 defaults to `dstargateway.org`, Menu 662
-becomes `Global` if unrecognized, Menu 664 is forced to `Auto Update`, Menu 710
-is forced to `On`, Menu 980 is forced to `COM+AF In/Out` and Menu 986 becomes
-`USB (Panel)` if unrecognized.
-
-Menu 711 uses an existing enabled, usable network when no WLAN values are
-supplied. Supplied `wlan_ssid` alone updates or enables an existing matching
-SSID; adding to the first empty slot needs a password for non-open security or
-`wlan_security` `open`. Supplied `wlan_password` or `wlan_security` alone
-updates the first usable network. The `wlan_security` default `wpa2-wpa3`
-applies only to a new slot. A non-open network (`wpa2`, `wpa2-wpa3` or `wpa3`)
-requires a non-empty password; a missing password is a blocker, and an existing
-non-open network with an empty password is not usable. Menu 650 accepts `Off`,
-`Direct Mode` and `Terminal Mode`; `Off` is required, and `Direct Mode` and
-`Terminal Mode` are blockers. The installer collects every blocker (Menu 650
-Direct Mode or Terminal Mode, a gateway callsign suffix equal to the MY
-callsign suffix, no usable Menu 711 network without credentials, a non-open
-network without a password, or a full access point list when adding a new
-SSID), prints them together, and writes nothing if any remain. `install --check`
-prints the planned changes and blockers without writing to the radio; it reads
-settings in programming mode, so the radio restarts.
+The panel program downloads the list once WLAN is up, as long as Menu 664 is
+`Auto Update`. The installer sets both, and fills in D-STAR and USB settings
+that hold nothing; see [Radio settings](configuration.md#radio-settings).
 
 ## The temporary URL and command injection
 
-The radio stores the XLX reflector hosts URL in its MCP image:
+Each of the radio's six profiles (PM Off and PM1 to PM5) has two reflector hosts
+URLs of up to 96 characters and a number that selects one of them. When the
+radio starts, the main unit hands the panel the selected URL of the profile in
+use. The installer replaces this one and leaves the others alone.
 
-- Page `0x051900`, field at `0x51901`, 96 bytes long.
-- Three copies at `0x51a01`, `0x51b01` and `0x51c01` (pages `0x51a00`,
-  `0x51b00` and `0x51c00`).
-- The primary field and the copies are inside the PM Off profile menu region
-  `0x51800..0x51e00`, so a standard radio backup includes them.
+The radio's settings have places for the URLs of three other host lists too. The
+main unit does not hand those to the panel, so a payload there does nothing.
+This and the selection were tried with the main unit's firmware 1.02 and 1.03 in
+the emulator, with URL 1 of PM Off and URL 2 of PM1 in use.
 
-The installer writes this payload into the primary field and all three copies,
-NUL padded to 96 bytes:
+The payload is:
 
 ```text
 'http://<laptop-ip>:<port>/x';wget -qO /tmp/p http://<laptop-ip>:<port>/p;. /tmp/p
@@ -91,10 +60,11 @@ When `ircddbgatewayd` starts, the shell runs:
    loop script.
 3. `. /tmp/p`. The shell sources the script and runs the command loop.
 
-The write uses the radio's MCP page protocol over USB: read page `0x051900`,
-replace bytes 1 to 96 with the payload, write the page, write the three
-copies, read everything back, and exit programming mode. The radio restarts.
-The original bytes are saved in the installer state before the write.
+The installer writes the payload over USB together with the settings, in one
+programming session of about half a minute: it reads the radio's settings, saves
+the original URL in its state, saves them as a backup, writes the changes and
+reads them back. The radio does not receive meanwhile, and starts again
+afterwards. If the backup or the state cannot be saved, nothing is written.
 
 ## The root command channel
 
@@ -224,16 +194,19 @@ takes effect.
 
 ## The URL restore
 
-After SSH works, the installer writes the original primary page bytes and the
-three original copy strings back over USB with the same MCP write, reads them
-back, and compares them with the saved values. The radio restarts. Normal XLX
-host updates then work again.
+After SSH works, the installer writes the original URL back in a second
+programming session, to the profile and number that it was taken from. The radio
+starts again. Normal XLX host updates then work again.
 
-If the restore fails, the installer keeps the original bytes in its state
-file. `tmd750-linux restore-url` writes them back later. `--keep-url` leaves
+If the restore fails, the original URL stays in the state file, and
+`tmd750-linux restore-url` writes it back later. `--keep-url` leaves
 the temporary URL in place on purpose, which is useful for debugging; the
-radio will contact your computer whenever `ircddbgatewayd` starts until you
+radio will contact your computer whenever it downloads the list, until you
 restore the URL.
+
+An install can find the temporary URL of an earlier one in the radio. It then
+keeps the original URL of the state file. When no state file knows the original,
+the factory URL takes its place, and the installer says so.
 
 ## The whole sequence
 
@@ -244,10 +217,10 @@ sequenceDiagram
     participant R as Radio (main unit)
     participant P as Panel Linux (root)
     U->>T: tmd750-linux install
-    T->>R: USB identify (ID, FV, TY), read D-STAR, WLAN and USB settings
-    T->>T: plan changes and blockers, apply D-STAR and WLAN settings
     T->>T: load or generate SSH key, start HTTP server, build payload
-    T->>R: MCP write URL page 0x051900 and copies, exit MCP
+    T->>R: enter programming mode, read settings and WLAN networks
+    T->>T: plan changes, save backup and state
+    T->>R: write settings and temporary URL, leave programming mode
     R-->>R: radio restarts
     P->>T: GET /x (XLX host file) and GET /p (command loop)
     T->>P: /cmd: install Dropbear bundle, key, passwd, unit, drop-in
@@ -255,7 +228,7 @@ sequenceDiagram
     T->>P: /cmd: start Dropbear, verify
     T->>P: ssh -i key root@radio: id, uname -a
     T->>P: /cmd: __quit__ (end command loop)
-    T->>R: MCP restore original URL page and copies, exit MCP
+    T->>R: enter programming mode, restore original URL, leave it
     R-->>R: radio restarts
     T->>P: ssh: systemctl reboot, wait for SSH, verify
     T-->>U: key path, radio IP, ssh command, verification result
@@ -265,8 +238,8 @@ sequenceDiagram
 
 | Item | Where | Restored or removed by |
 | --- | --- | --- |
-| D-STAR and WLAN settings | MCP settings pages (Menu 651, 660, 661, 662, 664, 710, 711, 980 and 986): supplied values, missing or invalid defaults, and forced Menu 664, 710 and 980 values | Not restored; other valid values are left unchanged |
-| Temporary XLX URL | MCP page `0x051900` bytes 1 to 96 and the three copies | Original bytes from state; `restore-url` |
+| D-STAR, WLAN and USB settings | Main unit settings; see [Radio settings](configuration.md#radio-settings) | Not restored; `before-install-*.d750` holds the earlier values |
+| Temporary URL | Main unit settings, in the place of the reflector hosts URL in use | The installer at the end; `restore-url` or `uninstall` |
 | Dropbear and libraries | `/etc/dropbear/` on p19 | `uninstall` removes `/etc/dropbear` |
 | Authorized keys | `/etc/dropbear/home/.ssh/authorized_keys` and `/etc/dropbear/authorized_keys` | `uninstall` removes `/etc/dropbear` |
 | Host key | `/etc/dropbear/dropbear_ed25519_host_key`, generated on first start or the bundled key with `--host-key bundle` | `uninstall` removes `/etc/dropbear` |
@@ -277,22 +250,21 @@ sequenceDiagram
 | WLAN drop-in | `/etc/systemd/system/wpa_supplicant@wlan0.service.d/10-dropbear.conf` | `uninstall` removes it |
 | Library parity files | `/etc/ld.so.conf.d/armhf.conf` and `/etc/ld.so.cache` | `uninstall` removes them if they were added |
 
-On persistent storage, the installer writes p19, the MCP URL field and the
-D-STAR and WLAN settings it changes. It does not write a firmware image or any
-other flash partition; temporary files live in `/tmp`.
+On persistent storage, the installer writes p19 and these settings of the main
+unit. It does not write a firmware image or any other flash partition; temporary
+files live in `/tmp`.
 
 ## Failure behavior
 
-- If any blocker remains during preflight, the installer prints all blockers
-  together and writes nothing. Run `install --check` to see the planned
-  changes and blockers without writing; it reads settings in programming mode,
-  so the radio restarts.
+- If anything blocks the install, the installer prints all blockers together
+  and writes nothing.
+- If the radio [stops answering](troubleshooting.md#the-radio-stops-answering)
+  while its memory is read, nothing was written.
 - If a step fails after the URL write, the installer tries to restore the
   original URL, keeps the state and backups, and prints the failing step and
   recovery commands.
 - If the radio never contacts the computer, the installer times out, restores
-  the URL as a best effort, and prints the Wi-Fi, LAN, firewall and laptop IP
-  checks.
+  the URL as a best effort, and prints the failing step and recovery commands.
 - Rerunning `install` is safe. It reuses the existing key, restarts Dropbear,
   updates the bundle, unit, drop-in and panel profile guard, refreshes the
   `known_hosts` entry, and keeps the existing state and backups. The state is

@@ -11,25 +11,13 @@ the radio over USB. You can also check the version in the radio's menu.
 | Root filesystem Dropbear and libraries | Present (`/usr/sbin/dropbear`, `/usr/lib/arm-linux-gnueabihf/*`) | Absent; only `libcrypt.so.2`, the factory GMP and `libz.so.1.3.2` |
 | Dropbear runtime used by the installer | Bundle on p19 | Bundle on p19 (required) |
 | `/lib/libc.so.6` and `/lib/ld-linux-armhf.so.3` | Present (glibc 2.37) | Present (same hashes) |
-| XLX URL field | `0x51901` | `0x51901` (from the v1.03 analysis) |
+| Reflector hosts URL | URL 1 or 2 of the profile in use, as its number says | Same (URL 1 of PM Off and URL 2 of PM1 tried in the emulator) |
 | XLX downloader | `ex5240-Head_main` runs `curl` with the URL unquoted; `ircddbgatewayd` also builds `wget -q -O <temp> <URL>` | Same paths; the v1.03 panel program changes the `curl` User-Agent and adds retry/WLAN checks |
 | URL command injection | Proven in live experiments | Proven in live experiments; the installer wrote the URL and the radio contacted the laptop |
 | p19 | Persists | Persists; the updater does not write p19 |
 | `WRITE_TARGETS` in `kenwood-tmd750` | `1.02` with type `K,2,1` | `1.03` with type `K,2,1` (the physical radio reports `1.03` and `K,2,1`) |
 | Root authorized key | `/etc/dropbear/home/.ssh/authorized_keys` on p19 | Same; the p6 `/home/root/.ssh` is replaced by the update |
 | Auto-start | WLAN drop-in on p19 | Same; the panel program mounts p19 and restarts WLAN |
-
-The panel program only fetches the XLX hosts URL when the D-STAR and WLAN
-settings are ready. The installer reads Menu 650 (Off), 651 (MY callsign), 660
-(Gateway Callsign), 661 (Gateway RPT Server), 662 (Gateway Type), 664 (Auto
-Update), 710 (WLAN On), 711 (access point), 980 (COM+AF In/Out) and 986 (DV
-Gateway Interface) before writing the URL. It preserves other valid values,
-fills in missing or invalid values with defaults, replaces existing valid
-D-STAR values when supplied, and forces Menu 664 to
-`Auto Update`, Menu 710 to `On` and Menu 980 to `COM+AF In/Out`. Menu 650
-accepts `Off`, `Direct Mode` and `Terminal Mode`; `Off` is required, and
-`Direct Mode` and `Terminal Mode` are blockers. All blockers are collected and
-printed together, and nothing is written if any remain.
 
 The v1.03 root filesystem has no Dropbear, no `libcrypt.so.1`, no
 `libtomcrypt`, no `libtommath` and no `/usr/lib/arm-linux-gnueabihf`. It has
@@ -39,34 +27,15 @@ therefore carries Dropbear 2022.83 with its own libraries, and the unit sets
 `LD_LIBRARY_PATH=/etc/dropbear/lib`. On v1.02 the bundle is also used, so both
 firmware versions run the same tested runtime.
 
-## The `WRITE_TARGETS` change
+## Supported radios
 
-The `kenwood-tmd750` crate admits firmware 1.02 and 1.03 with radio type
-`K,2,1` as write targets:
-
-```rust
-pub const WRITE_TARGETS: &[WriteTarget] = &[
-    WriteTarget { firmware: "1.02", radio_type: "K,2,1" },
-    WriteTarget { firmware: "1.03", radio_type: "K,2,1" },
-];
-```
-
-The MCP page write and `UsbRadio::change_memory` check this list and return
-`UnsupportedWriteTarget` for any other firmware string. Identification itself
-accepts any 1 to 8 printable ASCII firmware string, so `identify` works on
-any firmware.
-
-The v1.03 deck image in the emulator reports a write-target identity and the
-URL write, read-back and restore pass. The physical radio reports `1.03` and
-`K,2,1`; v1.02 live confirmation is pending. If another string is reported
-(for example the deck version `1.01`), add that string with `K,2,1` to
-`WRITE_TARGETS` in the kenwood repository, update its tests and documentation,
-commit, and pin the `kenwood` submodule in this repository to that commit.
-
-The v1.03 analysis says the URL field is `0x51901` and the main unit's MCP
-image is preserved; the emulator test confirms the page write on the v1.03
-deck image. The live v1.03 installer wrote the URL, the radio contacted the
-laptop, and the original URL was restored; v1.02 live confirmation is pending.
+`kenwood_tmd750::radio::WRITE_TARGETS` lists the radios that the library writes
+to: firmware 1.02 and 1.03, each with radio type `K,2,1`. For any other,
+`install` is refused and `install --check` reports a blocker; the identity line
+and `status` work with all of them. A physical radio with 1.03 reports `1.03`
+and `K,2,1`. A radio that reports another version or type needs an entry in
+`WRITE_TARGETS` of the `kenwood` repository, with its tests, and then a new pin
+of the submodule here.
 
 ## p19 persistence
 
@@ -74,9 +43,7 @@ The v1.03 updater writes p3/p4, p6/p7, p8/p9, p11, p12, p16/p17, p10 and p1.
 It does not write p19. p19 is a 50 MiB ext4 partition mounted at `/mnt`, with
 the `/etc` overlay upper directory at `/mnt/upper`.
 
-The installer writes p19, the MCP URL field and the D-STAR and WLAN settings it
-changes. Everything that must survive a reboot and a firmware update
-lives on p19:
+Everything that must survive a reboot and a firmware update lives on p19:
 
 - `/etc/dropbear/` with Dropbear, its libraries, the authorized keys and the
   generated host key;
@@ -97,38 +64,21 @@ record after the panel switches, so avoid power loss during the update.
 
 ## Verification status
 
-Live verification of the installer on v1.03 is recorded in the
-[Verified on table](../README.md#verified-on); v1.02 live verification is
-pending.
-
-Automated tests pass:
-
-- the unit and integration tests;
-- the emulator URL write, read-back and restore on the v1.02 release and the
-  v1.03 deck image;
-- the installer radio-flow emulator tests on v1.02 and v1.03;
-- the p19 overlay from the repository bundle;
-- the v1.03 systemd, Dropbear and SSH boot test (kenwood `panel_update`) with
-  this repository's bundle.
+[Testing](testing.md#current-results) has the results of the automated tests on
+both versions. On a radio:
 
 **v1.02.** The URL write and the command channel were proven in earlier radio
-experiments. The full installer flow (identity, URL write, command channel,
-bundle install, SSH login, URL restore, reboot verification, `status`,
-`uninstall`, idempotent reinstall) awaits a live run.
+experiments. No live run of the full installer is recorded.
 
-**v1.03.** The v1.03 deck image in the emulator reports a write-target
-identity and the URL write, read-back and restore pass; the v1.03 systemd,
-Dropbear and SSH boot test passes with this repository's bundle. The live
-v1.03 run recorded in [Testing](testing.md#current-results) ran `install`
-(exit 0, with SSH verified after reboot), `status` (SSH ok and Dropbear
-active), `uninstall` cleanup, and `restore-url`. It confirmed the physical
-radio's `1.03` and `K,2,1` identity, the URL write and restore, the `/p`
-command channel, the p19 files, Dropbear and SSH. The uninstall URL restore hit
-an MCP timeout while the radio was restarting; the URL was already the
-original.
-
-The [Verified on table](../README.md#verified-on) records the live installer
-and status results.
+**v1.03.** The [Verified on table](../README.md#verified-on) records live runs
+of version 0.1 and the two-session migration build: `install` (exit 0, with SSH
+verified after reboot) and `status` (SSH ok and Dropbear active). The migration
+run also confirmed that a version 1 state file loads as version 2 and that the
+original URL is restored. [Testing](testing.md#current-results) records the
+`uninstall` cleanup and `restore-url` details. They confirmed the physical
+radio's `1.03` and `K,2,1` identity, the URL write and restore, the `/p` command
+channel, the p19 files, Dropbear and SSH. The uninstall URL restore hit an MCP
+timeout while the radio was restarting; the URL was already the original.
 
 ## No firmware in the repository
 

@@ -2,10 +2,11 @@
 //! panel.
 //!
 //! The crate implements the installer behind the `tmd750-linux` command. It
-//! finds the radio on USB, writes a temporary reflector hosts URL into the
-//! radio's memory, serves a Dropbear bundle and a root command channel over
-//! HTTP, installs Dropbear and an SSH key on the persistent p19 overlay,
-//! restores the URL, and verifies SSH access before and after a reboot.
+//! stores a temporary reflector hosts URL in the radio over USB, serves a
+//! Dropbear bundle and a root command channel over HTTP, installs Dropbear and
+//! an SSH key on the persistent p19 overlay, restores the URL, and verifies SSH
+//! access before and after a reboot. The library `kenwood-tmd750` reads and
+//! writes the radio.
 //!
 //! Firmware 1.02 and 1.03 are supported. The repository contains no firmware
 //! image and no firmware key.
@@ -21,12 +22,13 @@
 //! | [`install`](mod@install) | Install, status, uninstall and URL restore flows |
 //! | [`key`] | SSH key loading and generation |
 //! | [`overlay`] | p19 overlay paths, files and edits |
-//! | [`radio`] | USB discovery, identification and URL memory reads and writes |
+//! | [`plan`] | The radio settings and the Wi-Fi network that an install needs |
+//! | [`radio`] | The programming sessions: check, prepare, restore and read |
 //! | [`server`] | Local HTTP server for the radio |
 //! | [`shell`] | Root command channel over HTTP |
 //! | [`ssh`] | SSH commands, verification and address discovery |
 //! | [`state`] | Installer state and backup records |
-//! | [`url`] | Reflector URL payload and page encoding |
+//! | [`url`] | Reflector URL payload, and where the radio keeps the URL |
 //!
 //! # Quick start
 //!
@@ -73,6 +75,7 @@ pub mod error;
 pub mod install;
 pub mod key;
 pub mod overlay;
+pub mod plan;
 pub mod radio;
 pub mod server;
 pub mod shell;
@@ -85,6 +88,6 @@ pub use config::{
 };
 pub use error::{Error, Result};
 pub use install::{
-    CheckReport, InstallReport, RestoreReport, StatusReport, UninstallReport, check, install,
-    restore_url, status, uninstall,
+    InstallReport, RestoreReport, StatusReport, UninstallReport, check, install, restore_url,
+    status, uninstall,
 };

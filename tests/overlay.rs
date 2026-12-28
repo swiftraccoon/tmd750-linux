@@ -3,7 +3,6 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
-use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;
@@ -22,8 +21,8 @@ use toml as _;
 use tmd750_linux::overlay::{
     ARMHF_CONF, AUTHORIZED_KEYS, AUTHORIZED_KEYS_PARITY, DROPBEAR_BIN, DROPBEAR_DIR, DROPBEAR_HOME,
     DROPBEAR_LIB_DIR, DROPIN, HEAD_PROFILE, HEAD_PROFILE_BACKUP, HOST_KEY, LD_SO_CACHE, MODE_DIR,
-    MODE_FILE, MODE_KEY, MODE_SCRIPT, MODE_SHADOW, PASSWD, ROOT_HOME, SHADOW, UNIT, UPPER_DIR,
-    WANTS_DIR, WANTS_LINK, armhf_conf, authorized_keys, backup_dir, dropbear_unit, edit_passwd,
+    MODE_FILE, MODE_KEY, MODE_SCRIPT, MODE_SHADOW, PASSWD, ROOT_HOME, SHADOW, UNIT, WANTS_DIR,
+    WANTS_LINK, armhf_conf, authorized_keys, backup_dir, dropbear_unit, edit_passwd,
     guard_head_profile, root_home, wpa_dropin,
 };
 
@@ -230,6 +229,11 @@ fn overlay_paths_match_the_verified_layout() {
     );
     assert_eq!(LD_SO_CACHE, "/etc/ld.so.cache", "ld.so.cache path");
     assert_eq!(
+        tmd750_panel::overlay::Overlay::Etc.upper(),
+        "/mnt/upper",
+        "overlay upper directory"
+    );
+    assert_eq!(
         HEAD_PROFILE, "/etc/profile.d/ex5240-head.sh",
         "panel profile path"
     );
@@ -237,7 +241,6 @@ fn overlay_paths_match_the_verified_layout() {
         HEAD_PROFILE_BACKUP, "ex5240-head.sh",
         "panel profile backup name"
     );
-    assert_eq!(UPPER_DIR, "/mnt/upper", "p19 upper directory");
     assert_eq!(MODE_FILE, 0o644, "ordinary file mode");
     assert_eq!(MODE_KEY, 0o600, "key file mode");
     assert_eq!(MODE_DIR, 0o700, "directory mode");

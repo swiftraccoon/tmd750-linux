@@ -35,8 +35,9 @@ any affiliation or endorsement.
 the radio's Linux system. It writes to the persistent p19 partition, adds
 files under `/etc` (including `/etc/dropbear/`, a systemd unit, a WLAN
 drop-in, and library parity files), writes `/etc/passwd` and `/etc/shadow` on
-p19 if p19 has none, and temporarily rewrites the XLX reflector hosts URL
-field over USB/MCP. The installer reboots the radio. It does not rewrite the
+p19 if p19 has none, changes D-STAR, WLAN and USB settings over USB, and
+replaces the reflector hosts URL for the time of the install. The installer
+reboots the radio. It does not rewrite the
 firmware image, but it relies on observed, undocumented behavior of the
 radio's firmware and Linux system. If the install is interrupted, the URL may
 remain changed; `tmd750-linux restore-url` can restore it if the radio is
@@ -53,18 +54,19 @@ but it may not recover every bricked radio. The authors cannot recover your
 radio for you.
 
 The installer saves the original URL and `.d750` backups on your computer and
-copies of the existing p19 files under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`
-on the radio, and it restores the URL when it finishes. No backup is a
-guarantee, and the on-radio p19 copies are lost if p19 is reformatted or
-damaged. You should save your own copy of the radio's settings and memories
-before you install, for example with Kenwood's MCP-D750 or a `.d750` export,
-and keep the installer's backups until you are satisfied that the radio works.
+copies of the existing p19 files under
+`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio, and it
+restores the URL when it finishes. No backup is a guarantee, and the on-radio
+p19 copies are lost if p19 is reformatted or damaged. You should save your own
+copy of the radio's settings and memories before you install, for example with
+Kenwood's MCP-D750 or a `.d750` export, and keep the installer's backups until
+you are satisfied that the radio works.
 
-Live installer verification is recorded for v1.03; v1.02 verification is
-pending. The automated tests cover the host, the emulator, and the v1.03
-systemd/Dropbear boot test, but they are not a guarantee that the installer
-will work on every radio, firmware version, USB adapter, operating system, or
-network. See [Testing](testing.md) and [Verified on](../README.md#verified-on).
+A live installer run is recorded for v1.03, and none for v1.02. The automated
+tests cover the host, the emulator, and the v1.03 systemd/Dropbear boot test,
+but they are not a guarantee that the installer will work on every radio,
+firmware version, USB adapter, operating system, or network. See
+[Testing](testing.md) and [Verified on](../README.md#verified-on).
 
 ## We are not responsible for bricking or other damage
 
@@ -110,7 +112,7 @@ damage was caused by third-party software, or may not be able to recover the
 radio. Ask Kenwood in writing whether your radio is covered before you install
 if warranty coverage matters to you. Do not assume that because the installer
 does not rewrite the firmware image, Kenwood will treat the radio as
-unmodified. The p19 overlay and the URL field are changes to the radio.
+unmodified. The p19 overlay and the settings are changes to the radio.
 
 ## Other things you are responsible for
 

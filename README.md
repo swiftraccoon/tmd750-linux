@@ -20,23 +20,25 @@ v1.03 firmware update.
 
 ## Quick start
 
-[Back up your settings](docs/getting-started.md#back-up-your-settings)
-before making changes. See [Verified on](#verified-on) for the live installer
-result.
+1. [Back up your settings](docs/getting-started.md#back-up-your-settings).
+2. Turn WLAN (Menu 710) off when it is on; the installer turns it on. With WLAN
+   on, the radio sometimes stops answering while its memory is read. Nothing is
+   written then: turn the radio off and on, and run the command again.
+3. Run the installer:
 
-```sh
-tmd750-linux install
-```
+   ```sh
+   tmd750-linux install
+   ```
 
 The installer finds the radio on USB, generates an SSH key on your computer
 and installs Dropbear (a small SSH server) and your public key on the radio.
-It also fills in missing or invalid D-STAR and WLAN settings; supplied D-STAR
-and WLAN values replace existing valid values, and defaults apply only when
-the radio has no valid value. By default it restores the original XLX reflector
-hosts URL, reboots the radio and checks SSH. It does not undo other changes you
-made during setup. Run `tmd750-linux install --check` to preview the planned
-changes and blockers without writing to the radio; it reads settings in
-programming mode, so the radio restarts.
+It turns WLAN on and fills in
+[the settings](docs/configuration.md#radio-settings) that hold nothing. By
+default it restores the original reflector hosts URL, reboots the radio and
+checks SSH. The radio starts again three times.
+
+`tmd750-linux install --check` prints the planned changes and what blocks an
+install. It writes nothing, but the radio starts again.
 
 The following example illustrates the format of a success message.
 
@@ -62,36 +64,26 @@ overwritten.
   every boot.
 - A guarded panel profile so an interactive SSH login does not start a second
   `ex5240-Head_main` process.
-- D-STAR and WLAN settings applied: values supplied with `--callsign`,
-  `--gateway-callsign`, `--repeater-server`, `--wlan-ssid`, `--wlan-password`
-  and `--wlan-security` replace existing valid values, and defaults fill
-  missing or invalid values.
-- The exact `ssh` command, the host key fingerprint, the original XLX URL
-  restored, and backups and a state file for `status`, `restore-url` and
-  `uninstall`.
+- The exact `ssh` command, the host key fingerprint, and backups and a state
+  file for `status`, `restore-url` and `uninstall`.
 
 ### Requirements
 
 - Read the [Disclaimer](#disclaimer). You install at your own risk.
 - A Kenwood TM-D750 on firmware 1.02 or 1.03.
-- The radio and your computer on the same LAN. The installer forces WLAN on
-  (Menu 710), uses an existing usable network in Menu 711, or adds or updates
-  one from supplied WLAN values.
-- Menu 650 (DV Gateway Mode) Off; Direct Mode and Terminal Mode are blockers.
-  The installer fills in missing or invalid D-STAR and USB settings (Menu 651,
-  660, 661, 662 and 986), forces Menu 664 to `Auto Update`, Menu 710 to `On`
-  and Menu 980 to `COM+AF In/Out`, and preserves other valid values. Supplied
-  D-STAR values replace existing valid values. It reports all blockers
-  together and writes nothing if any blocker remains.
+- The radio and your computer on the same LAN: a network in Menu 711 that the
+  radio joins by itself, or its name and password for `--wlan-ssid` and
+  `--wlan-password`.
+- Menu 650 (DV Gateway Mode) Off.
 - A USB-C cable to the radio's main unit (the panel USB-C port also works).
 - macOS, Linux or Windows with an `ssh` client; Rust 1.99 or newer only when
   building from source. Linux release binaries need glibc 2.35 or newer and
   `libudev.so.1` (`libudev1` on Debian and Ubuntu).
 
-The installer writes the p19 overlay, applies D-STAR and WLAN settings, and
-temporarily rewrites the XLX reflector hosts URL field,
-then restores it. It does not rewrite the firmware image. See
-[How it works](docs/how-it-works.md) for the details.
+The installer writes the p19 overlay, changes D-STAR, WLAN and USB settings, and
+replaces the reflector hosts URL for the time of the install. It does not
+rewrite the firmware image. See [How it works](docs/how-it-works.md) for the
+details.
 
 ## Documentation
 
@@ -116,21 +108,21 @@ Developer and contributor documents: [Architecture](docs/architecture.md),
 
 ## Verified on
 
-A live installer run on firmware 1.03 is recorded below; v1.02 live
-confirmation is pending.
+The live runs below were made on firmware 1.03. No live run on 1.02 is
+recorded.
 
 | Date | Radio | Firmware | Host OS | Check | Result |
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-26 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status` | Install exited 0 and verified SSH after reboot; status reported SSH ok, Dropbear active, and the original URL restored. |
+| 2026-12-28 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status`, two-session migration | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored. |
 
 The independent USB backup check and the uninstall detail are in
 [Testing](docs/testing.md).
 
-Automated tests passed, including the unit and integration tests, the
-emulator URL write, read-back and restore on firmware 1.02 and 1.03, the
-installer radio-flow emulator tests on 1.02 and 1.03, the p19 overlay, and
-the v1.03 systemd, Dropbear and SSH boot test with this repository's bundle.
-See [Testing](docs/testing.md) for the full results and the live checklist.
+What the installer does with the radio's memory was also tried with the main
+unit's firmware 1.02 and 1.03 in the emulator, and the p19 overlay, Dropbear and
+SSH with the panel's Linux system of 1.03. See [Testing](docs/testing.md) for
+the results and the live checklist.
 
 ## What is in the repository
 

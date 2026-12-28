@@ -10,13 +10,12 @@ and untested behavior.
 | Test | Firmware | Result |
 | --- | --- | --- |
 | Unit and integration tests | host | Pass |
-| Emulator URL write, read-back and restore | 1.02 | Pass |
-| Emulator URL write, read-back and restore | 1.03 | Pass |
-| Emulator installer radio flow (`write_url`, `read_url`, `restore_url`) | 1.02 | Pass (96.69 s) |
-| Emulator installer radio flow (`write_url`, `read_url`, `restore_url`) | 1.03 | Pass (87.98 s) |
+| [Emulator tests](#emulator-test) of `check`, `prepare`, `restore` and `read_url` | 1.02 | Pass (41.28 s) |
+| [Emulator tests](#emulator-test) of `check`, `prepare`, `restore` and `read_url` | 1.03 | Pass (36.53 s) |
 | p19 overlay from the repository bundle | host | Pass |
 | Kenwood `panel_update` v1.03 systemd, Dropbear and SSH boot | 1.03 | Pass (75.00 s, podman) |
 | Live `tmd750-linux install`, `status`, `uninstall` cleanup, `restore-url` | 1.03 | Install, status, and `restore-url` passed; uninstall cleanup passed; uninstall URL restore hit an MCP timeout while the radio was restarting (the URL was already original) |
+| Live `tmd750-linux install` and `status`, two-session migration | 1.03 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored |
 
 The `panel_update` run used this repository's `bundle/` and a synthetic p19
 overlay built from it.
@@ -55,9 +54,13 @@ feature, and clippy runs with `--all-features`.
 
 Coverage:
 
-- `url`: payload length and printable ASCII, primary page bytes (offset 1, NUL
-  padding, other bytes preserved), copies, `--probe-url` scheme and quoting,
-  shared field validation.
+- `url`: payload length and printable ASCII, `--probe-url` scheme and quoting,
+  recognizing a payload, and `UrlSlot` serialization.
+- `plan`: the changes on an empty and on a ready radio, callsigns, Wi-Fi
+  networks, and every blocker.
+- `radio`: which URL counts as the original, the URL in use by profile and
+  number, the factory URL, the saved state, nothing changed with a blocker or
+  when the state cannot be saved, the earlier state put back.
 - `overlay`: passwd edit (factory, already edited, missing root, extra lines),
   panel profile guard (factory, idempotent, CRLF, indentation, missing launch
   line, `sh -n`), unit and drop-in exact contents, path table, mode constants,
@@ -75,18 +78,19 @@ Coverage:
   config isolation, boot ID validation, host key fingerprint matching for
   ports, hashed entries and multiple keys, ARP parsing for macOS, Linux, and
   Windows, MAC and IP discovery fallbacks, timeout formatting.
-- `state`: state JSON round-trip, version check before full parse, field
-  validation, unique temporary files, private directory and file modes,
-  original URL page bytes, backups, SSH port, per-install reset.
+- `state`: state JSON round-trip, version check before full parse, reading
+  version 1, field validation, unique temporary files, private directory and
+  file modes, backups, SSH port, per-install reset.
 - `config`: defaults, TOML load and save, overrides, validation after
   overrides, resolution, explicit identity and port tracking, probe URL
   validation, round-trippable TOML.
 - `shell`: command script with `--post-file` and `--post-data` fallback, fake
   `wget` execution, private temporary directory, exit marker parsing and CRLF.
-- `install`: settings preflight, state reset, reboot change logic, scripts,
-  panel profile backup and restore, backup and restore behavior.
+- `install`: reboot change logic, scripts, panel profile backup and restore,
+  backup and restore behavior.
 - `tests/cli.rs`: clap parsing, help, exit codes, config round-trip, scoped
-  environment variables.
+  environment variables, `restore-url` and `uninstall` without a radio when the
+  URL is back.
 - `tests/url.rs`, `tests/overlay.rs`, `tests/server.rs`: integration coverage
   of the same contracts through the public library surface.
 
@@ -101,41 +105,38 @@ Environment variables:
 | Variable | Meaning |
 | --- | --- |
 | `TMD750_V102_RELEASE` | Path to a v1.02 release firmware file |
-| `TMD750_V103_ZIP` | Path to a v1.03 update archive |
-| `TMD750_V103_KEY` | v1.03 firmware key as hexadecimal digits |
-| `TMD750_V103_PREFIX_MASK` | v1.03 prefix mask as hexadecimal digits |
+| `TMD750_V103_DECK` | Path to the decrypted main unit image of v1.03 |
+| `TMD750_V103_ZIP` | In place of the image: path to a v1.03 update archive |
+| `TMD750_V103_KEY` | For the archive: v1.03 firmware key as hexadecimal digits |
+| `TMD750_V103_PREFIX_MASK` | For the archive: v1.03 prefix mask as hexadecimal digits |
 
-The tests use `tmd750-emu`'s `EmulatedRadio` to run the main unit firmware.
-`url_page_write_and_restore_on_v102` and
-`url_page_write_and_restore_on_v103` call `radio::write_url_pages` to write
-the payload to the primary page and all three copies, read them back in a
-second session with `radio::read_url_pages`, restore the originals with
-`radio::restore_url_pages`, and verify the primary field and copies in a
-fourth session. Both firmware versions must report a write-target identity.
+Each test runs on every version whose firmware is named, and passes with a
+`skipped` line when none is.
 
-`installer_radio_flow_on_v102` and `installer_radio_flow_on_v103` cover the
-installer radio layer on the v1.02 and v1.03 deck images. They find the
-emulated radio with `UsbRadio::find_with`, then drive `write_url`, `read_url`
-and `restore_url` through `UsbRadio<EmulatedHost>`, using `.d750` backup files
-in a temporary directory and checking the primary field and all three copies.
-They do not drive the installer's HTTP command channel or SSH. No single
-emulator test drives the entire HTTP command-channel/SSH installer end to end;
-the kenwood `panel_update` test below covers the panel Linux boot, systemd,
-Dropbear and SSH separately.
+The tests turn on a factory-new radio in `tmd750-emu`'s `EmulatedRadio` and call
+`radio::check`, `prepare`, `restore` and `read_url`, which are the functions
+that the commands use:
 
-v1.02:
+- A factory-new radio is prepared and restored. The whole memory of settings and
+  networks is compared: after `prepare` it differs from before in the plan and
+  the payload only, after `restore` in the plan only. Each call starts the radio
+  once.
+- The same with PM1 in use and URL 2 selected there.
+- With Menu 650 on, or without a network, nothing is written, and no state or
+  backup is left.
+- A payload in the radio is not taken for the original URL, with and without a
+  state file.
+- A state file of version 1 puts its URL back.
+- When the library cannot save its backup, nothing is written, and the earlier
+  state file comes back.
 
-```sh
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-  cargo test --release --features emulator --test emulator -- --ignored
-```
-
-v1.02 and v1.03:
+They do not drive the installer's HTTP command channel or SSH; the kenwood
+`panel_update` test below covers the panel Linux boot, systemd, Dropbear and
+SSH.
 
 ```sh
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_V103_KEY=<hex> TMD750_V103_PREFIX_MASK=<hex> \
+TMD750_V103_DECK=/path/to/deck.bin \
   cargo test --release --features emulator --test emulator -- --ignored
 ```
 
@@ -241,6 +242,8 @@ podman run --rm -it \
   -e TMPDIR=/tmp \
   -e TMD750_V102_RELEASE=/firmware/release.bin.gz \
   -e TMD750_V103_ZIP=/firmware/TM-D750_V103.zip \
+  -e TMD750_V103_KEY=<hex> \
+  -e TMD750_V103_PREFIX_MASK=<hex> \
   -e TMD750_DROPBEAR_BUNDLE=/work/bundle \
   -w /work rust:1.99.1-bookworm \
   sh -c 'apt-get update && apt-get install -y bubblewrap qemu-user-static e2fsprogs openssh-client util-linux procps && cargo test --release --test systemd -- --ignored'
@@ -263,11 +266,12 @@ observed result. Keep independent reads and restores in this document.
 
 ### v1.02
 
-1. `tmd750-linux install`; verify the identity, D-STAR/WLAN/USB settings
-   preflight, URL write, `/p` request, root shell, bundle download,
-   `dropbear -V`, `ld-linux --list`, and SSH login. Verify the printed host key
+1. `tmd750-linux install`; verify the identity, the printed changes, the URL
+   write, `/p` request, root shell, bundle download, `dropbear -V`,
+   `ld-linux --list`, and SSH login. Verify the printed host key
    fingerprint matches `ssh-keyscan -t ed25519 <ip> | ssh-keygen -lf -`.
-2. Verify the URL field is restored (`0x51901` and the copies).
+2. Verify the original URL is back, on a radio that uses URL 1 of PM Off and on
+   one that uses another profile or URL 2.
 3. Verify `systemctl is-active dropbear.service`, `/proc/<pid>/exe`, and the
    loaded libraries.
 4. Reboot with `systemctl reboot` and with a power cycle; verify SSH both
@@ -320,42 +324,23 @@ observed result. Keep independent reads and restores in this document.
 
 ## Remaining gaps
 
-- **Recorded live installer run.** A dated v1.03 live run is recorded in the
-  [Verified on table](../README.md#verified-on); v1.02 live confirmation is
-  pending.
-- **Full installer end to end in the emulator.** No single emulator test
-  drives the entire HTTP command-channel/SSH installer end to end.
-  `tests/emulator.rs` covers the radio layer (`write_url`, `read_url`,
-  `restore_url`), and the kenwood `panel_update` test covers the panel Linux
-  boot, systemd, Dropbear and SSH separately.
-- **Physical v1.03 `FV` and `TY`.** `kenwood-tmd750` admits firmware `1.02`
-  and `1.03` with type `K,2,1`; the v1.03 deck image in the emulator reports
-  a write-target identity and the URL write, read-back and restore pass. Live
-  confirmation on v1.03: the radio reports `1.03` and `K,2,1`; v1.02 live
-  confirmation is pending. If another string is reported, add it to
-  `WRITE_TARGETS` in the `kenwood` repository.
-- **v1.03 injection and MCP page write.** The v1.03 analysis says the URL
-  field is still `0x51901` and the main unit's MCP image is preserved; the
-  emulator test confirms the page write on the v1.03 deck image. Live
-  confirmation on v1.03: the installer wrote the URL, the radio contacted the
-  laptop, and the original URL was restored. v1.02 live confirmation is
-  pending.
-- **v1.03 busybox `wget --post-file`.** The installer checks that `wget`
-  supports `--post-file` or `--post-data`, and the `/p` script falls back to
-  `--post-data`. Live confirmation on v1.03: the command channel ran commands
-  and posted output.
-- **v1.03 `systemctl reboot` and QuickBoot.** Live confirmation on v1.03:
-  QuickBoot resume preserves the kernel boot ID and uptime, resets PIDs, and
-  restarts Dropbear; the installer uses the Dropbear main PID to detect the
-  restart. The QuickBoot shutdown does not occur every time and can stay in
-  progress for several minutes. The radio may stay off; if it does, press the
-  power button after the microphone LEDs turn off. v1.02 live confirmation is
-  pending.
+- **Live runs.** The recorded runs were made on v1.03, at the panel port, with
+  URL 1 of PM Off in use. The first used version 0.1; the second used the
+  two-session migration build. The [Verified on table](../README.md#verified-on)
+  records the install and status; [Current results](#current-results) records
+  the uninstall and `restore-url` details. They confirmed the identity `1.03`
+  and `K,2,1`, the command channel, `wget --post-file` or its fallback, SSH, and
+  that QuickBoot resume preserves the kernel boot ID and uptime, resets PIDs,
+  and restarts Dropbear. No live run is recorded for v1.02, for the main unit's
+  port, for another profile, or for URL 2.
+- **Which URL the panel downloads.** The main unit hands it URL 1 or 2,
+  whichever is selected: tried in the emulator with URL 1 of PM Off and URL 2 of
+  PM1. That the panel then downloads it was seen live with URL 1 of PM Off.
+- **Full installer end to end in the emulator.** `tests/emulator.rs` covers what
+  the installer does with the main unit, and the kenwood `panel_update` test the
+  panel Linux boot, systemd, Dropbear and SSH. No test joins them.
 - **Windows hardware.** CI tests the core logic on Windows; USB hardware and
   emulator tests run on macOS and Linux. Windows support is best effort.
-- **Panel port only.** The library prefers the main unit and handles settle.
-  The panel port was confirmed live on v1.03; main-unit live verification is
-  pending.
 - **Radio settings after install.** Verify settings, WLAN, D-STAR, USB, and
   display on live hardware.
 

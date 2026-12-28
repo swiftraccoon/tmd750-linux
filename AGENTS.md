@@ -38,14 +38,11 @@ login failed:
 3. Diagnose failures with `docs/troubleshooting.md` and recover with
    `docs/recovery.md`. Use `tmd750-linux status` and `tmd750-linux config` to
    inspect the current state and effective configuration.
-4. Report only observed results. Automated tests pass (the unit and
-   integration tests, the emulator URL write, read-back and restore on v1.02
-   and v1.03, the installer radio-flow emulator tests on v1.02 and v1.03, the
-   p19 overlay, and the kenwood `panel_update` v1.03 systemd, Dropbear and SSH
-   test with this repository's bundle). Live installer verification on v1.03
-   is recorded in the README Verified on table; v1.02 live verification is
-   pending. Do not invent live output, firmware identities, or "verified"
-   claims. Mark anything not observed as inference.
+4. Report only observed results. `docs/testing.md` has the results of the
+   automated tests, and the README Verified on table a live run of version 0.1
+   on v1.03. No live run on v1.02 is recorded. Do not invent live output,
+   firmware identities, or "verified" claims. Mark anything not observed as
+   inference.
 
 ## Project rules
 
@@ -54,27 +51,39 @@ login failed:
   directory holds third-party open-source binaries only (Dropbear and its
   libraries), with licenses in `bundle/LICENSES/`.
 - **The `kenwood` submodule is pinned.** It is a git submodule at commit
-  `2689631e` (`shallow = true`). Kenwood crate changes go in the `kenwood`
-  repository, not by editing files inside the submodule. To update the pin,
-  commit in `kenwood`, then `git -C kenwood checkout <commit>` and commit the
-  updated gitlink in this repository.
+  `53406db529f73dcc41e872519683f5dbc8654e74` (`shallow = true`). Kenwood crate
+  changes go in the `kenwood` repository, not by editing files inside the
+  submodule. To update the pin, commit in `kenwood`, then
+  `git -C kenwood checkout <commit>` and commit the updated gitlink in this
+  repository.
+- **The radio is the library's work.** Settings, Wi-Fi networks, sessions,
+  backups, and waiting come from `kenwood-tmd750`, and the panel's paths from
+  `tmd750-panel`. Add a missing call there instead of a detour here. Start no
+  programming session that a command does not need: the radio starts again after
+  each, and it can stop answering during one while WLAN is on.
 - **Bundle manifest and hashes.** `bundle/manifest.json` records every file's
-  name, size, SHA-256, version, and license. `bundle::verify()` checks the
+  name, size, SHA-256, mode, and license, and the Dropbear version.
+  `bundle::verify()` checks the
   embedded files against the manifest at startup and in tests. Do not change
   bundle files without updating the manifest, the hashes, and the licenses.
   The `bundle/` layout mirrors `/etc/dropbear` so the kenwood `panel_update`
   test can consume it directly.
-- **Install must restore the URL and keep backups.** Before writing the
-  injected URL, the installer saves the original primary field and the three
-  copies in the state and keeps the `.d750` backup. It restores the original
+- **Install must restore the URL and keep backups.** Before anything is
+  written, the original URL is saved in the state with its profile and number,
+  and what the radio held in a `.d750` backup. When either cannot be saved,
+  nothing may be written. The installer restores the original
   URL after a successful install, attempts a best-effort restore on failure,
   and exposes `restore-url` for manual recovery. Never overwrite the user's
   private key; an existing key is reused.
+- **Only the URL in use is replaced.** That is URL 1 or 2 of the profile in use,
+  whichever is selected there. The three fields at `0x51a01`, `0x51b01`, and
+  `0x51c01` look like copies of the first, but belong to other host lists. The
+  main unit does not hand them to the panel, so a payload there does nothing.
 - **Distinguish hardware checks from installer verification.** The
-  [Verified on table](README.md#verified-on) records the live v1.03 installer
-  run on a modified radio; the independent USB backup check is in
-  [Testing](docs/testing.md#independent-usb-backup). v1.02 live verification
-  is pending. Do not claim live results until they are recorded.
+  [Verified on table](README.md#verified-on) records a live run on a modified
+  radio; the independent USB backup check is in
+  [Testing](docs/testing.md#independent-usb-backup). Do not claim live results
+  until they are recorded.
 - **Prose style.** Plain, factual prose. No em dashes; use commas, semicolons,
   or parentheses. Avoid relative claims ("currently", "new", "latest", "not
   yet") in reference material. Use direct sentences and concrete names.
@@ -134,11 +143,14 @@ when the pack changes.
 The default `cargo test` needs no radio and no firmware. Two test targets are
 `#[ignore]` and read firmware or images from environment variables:
 
-- `tests/emulator.rs` (needs `--features emulator` and firmware):
+- `tests/emulator.rs` (needs `--features emulator`; runs on every version whose
+  firmware is named, and is skipped without any):
   - `TMD750_V102_RELEASE`: path to a v1.02 release firmware file.
-  - `TMD750_V103_ZIP`: path to a v1.03 update archive.
-  - `TMD750_V103_KEY`: the v1.03 firmware key as hexadecimal digits.
-  - `TMD750_V103_PREFIX_MASK`: the v1.03 prefix mask as hexadecimal digits.
+  - `TMD750_V103_DECK`: path to the decrypted main unit image of v1.03, or
+    instead of it:
+  - `TMD750_V103_ZIP`: path to a v1.03 update archive, with `TMD750_V103_KEY`
+    and `TMD750_V103_PREFIX_MASK`, the v1.03 firmware key and prefix mask as
+    hexadecimal digits.
 - `tests/systemd.rs` (checks the p19 overlay from the embedded bundle and,
   with firmware and `debugfs`, the v1.03 root filesystem):
   - `TMD750_V102_RELEASE`, `TMD750_V103_ZIP`: firmware files.
@@ -159,9 +171,7 @@ Commands:
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
   cargo test --release --features emulator --test emulator -- --ignored
 
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_V103_KEY=<hex> TMD750_V103_PREFIX_MASK=<hex> \
+TMD750_V103_DECK=/path/to/deck.bin \
   cargo test --release --features emulator --test emulator -- --ignored
 
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
@@ -197,7 +207,8 @@ v1.02:
 
 1. `tmd750-linux install`; verify the identity, URL write, `/p` request, root
    shell, bundle download, `dropbear -V`, `ld-linux --list`, and SSH login.
-2. Verify the URL field is restored (`0x51901` and the copies).
+2. Verify the original URL is back, on a radio that uses URL 1 of PM Off and on
+   one that uses another profile or URL 2.
 3. Verify `systemctl is-active dropbear.service`, `/proc/<pid>/exe`, and the
    loaded libraries.
 4. Reboot with `systemctl reboot` and with a power cycle; verify SSH both
@@ -273,8 +284,9 @@ tmd750-linux/
 │   ├── cli.rs                   # clap definitions
 │   ├── config.rs                # Config, overrides, defaults, TOML
 │   ├── install.rs               # install, status, uninstall, restore-url
-│   ├── radio.rs                 # find, identify, URL write/restore
-│   ├── url.rs                   # payload construction, page bytes
+│   ├── plan.rs                  # settings that an install changes, blockers
+│   ├── radio.rs                 # programming sessions: check, prepare, restore
+│   ├── url.rs                   # payload construction, URL in use
 │   ├── server.rs                # local HTTP server and /p script
 │   ├── shell.rs                 # command channel client
 │   ├── bundle.rs                # embedded bundle, manifest, hashes

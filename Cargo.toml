@@ -19,7 +19,6 @@ emulator = ["tmd750-emu/unicorn"]
 clap = { version = "4.6", features = ["derive", "env"] }
 cli-console = { path = "kenwood/crates/cli-console" }
 kenwood-tmd750 = { path = "kenwood/crates/tmd750" }
-kenwood-transport = { path = "kenwood/crates/kenwood-transport" }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -36,11 +35,15 @@ toml = "0.8"
 tempfile = "3"
 tmd750-emu = { path = "kenwood/crates/tmd750-emu" }
 tmd750-fw = { path = "kenwood/crates/tmd750-fw" }
+tokio = { version = "1", features = ["test-util"] }
 
 [lints]
 workspace = true
 
 [workspace]
+# The library is a workspace of its own. Its crates would be members here too, and
+# add what only their tests need to the lock file and the dependency check.
+exclude = ["kenwood"]
 resolver = "3"
 
 [workspace.lints.rust]

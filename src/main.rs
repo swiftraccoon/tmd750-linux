@@ -11,7 +11,6 @@ use tmd750_linux::cli::{Cli, run};
 // These packages do their work in the library. Naming them here satisfies the
 // `unused_crate_dependencies` lint for the binary target.
 use kenwood_tmd750 as _;
-use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;

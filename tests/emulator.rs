@@ -1,9 +1,11 @@
-//! The URL page write and restore against the main unit's own firmware.
+//! What the installer does with the radio, tried on the main unit's own firmware
+//! in an emulator.
 //!
 //! The firmware is not part of this repository. `TMD750_V102_RELEASE` names a
-//! decrypted 1.02 release, raw or gzip-compressed. To repeat the test on 1.03,
-//! set `TMD750_V103_ZIP`, `TMD750_V103_KEY` and `TMD750_V103_PREFIX_MASK` as
-//! well.
+//! decrypted 1.02 release, raw or gzip-compressed. For 1.03, `TMD750_V103_DECK`
+//! names the decrypted image of the main unit, or `TMD750_V103_ZIP` the update
+//! archive, for which `TMD750_V103_KEY` and `TMD750_V103_PREFIX_MASK` have to be
+//! set as well. Each test runs on every firmware that is named.
 //!
 //! ```text
 //! TMD750_V102_RELEASE=release.bin.gz cargo test --release --features emulator \
@@ -13,7 +15,6 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
-use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;
@@ -32,236 +33,414 @@ use toml as _;
 
 #[cfg(feature = "emulator")]
 mod emulator {
-    use std::net::Ipv4Addr;
     use std::path::PathBuf;
     use std::time::Duration;
+    use std::{env, fs};
 
-    use kenwood_tmd750::{Identity, Radio, UsbRadio};
-    use kenwood_transport::Transport as _;
-    use tmd750_emu::radio::{EmulatedRadio, Port};
-    use tmd750_fw::firmware::PrefixMask;
-    use tmd750_fw::release::{FirmwareFile, FirmwareKey, Part};
-    use tmd750_linux::radio::{
-        read_url, read_url_pages, restore_url, restore_url_pages, write_url, write_url_pages,
-    };
-    use tmd750_linux::url::build_payload;
+    use kenwood_tmd750::memory::AccessPointList;
+    use kenwood_tmd750::protocol::mcp::regions;
+    use kenwood_tmd750::{Change, Configuration, Profile, Setting, Settings, TmD750};
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tmd750_emu::radio::{EmulatedHost, EmulatedRadio, Port};
+    use tmd750_fw::release::{FirmwareFile, Part};
+    use tmd750_linux::Error;
+    use tmd750_linux::config::{Config, ResolvedConfig};
+    use tmd750_linux::key::SshKey;
+    use tmd750_linux::radio::{Changes, check, prepare, read_url, restore};
+    use tmd750_linux::state::State;
+    use tmd750_linux::url::{UrlSlot, build_payload, factory_url};
 
     type Failure = Box<dyn std::error::Error + Send + Sync>;
     type TestResult = Result<(), Failure>;
 
-    const TEST_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 88, 15);
-    const TEST_PORT: u16 = 8000;
-    /// From the end of a programming session until the ports have vanished.
-    const PORTS_VANISH: Duration = Duration::from_secs(1);
+    const URL: &str = "https://example.com/hosts.txt";
+    /// How long a radio may take to start.
+    const START: Duration = Duration::from_secs(60);
 
-    fn env_path(name: &str) -> Option<PathBuf> {
-        std::env::var_os(name).map(PathBuf::from)
+    /// Whether the test runs as root, which can write a `0o500` directory.
+    #[cfg(unix)]
+    fn is_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .is_some_and(|uid| uid.trim() == "0")
     }
 
-    async fn open(
-        emulated: &EmulatedRadio,
-    ) -> Result<Radio<tmd750_emu::radio::Connection>, Failure> {
-        let mut radio = Radio::new(emulated.connect(Port::PanelUsb).await?);
-        let _identity = radio.identify().await?;
-        Ok(radio)
-    }
-
-    /// Close the connection to the radio.
-    async fn close(radio: Radio<tmd750_emu::radio::Connection>) -> TestResult {
-        let mut connection = radio.into_transport();
-        connection.close().await?;
-        Ok(())
-    }
-
-    async fn restart(
-        emulated: &EmulatedRadio,
-    ) -> Result<Radio<tmd750_emu::radio::Connection>, Failure> {
-        tokio::time::sleep(PORTS_VANISH).await;
-        open(emulated).await
-    }
-
-    /// Write `payload` to the primary page and all three copies, verify them in
-    /// a second session, restore the originals and verify them in a fourth.
-    async fn write_verify_and_restore(emulated: &EmulatedRadio, payload: &str) -> TestResult {
-        // Session 1: read the original fields and write the payload to all pages.
-        let mut radio = open(emulated).await?;
-        let original = write_url_pages(&mut radio, payload).await?;
-        close(radio).await?;
-
-        // Session 2: verify the payload in the primary field and all three copies.
-        let mut radio = restart(emulated).await?;
-        let written = read_url_pages(&mut radio).await?;
-        close(radio).await?;
-        assert_eq!(
-            written.primary, payload,
-            "the second session reads the payload in the primary field"
-        );
-        assert_eq!(
-            written.copies,
-            [payload.to_owned(), payload.to_owned(), payload.to_owned()],
-            "the second session reads the payload in all three copies"
-        );
-
-        // Session 3: restore the original fields.
-        let mut radio = restart(emulated).await?;
-        restore_url_pages(&mut radio, &original.primary, &original.copies).await?;
-        close(radio).await?;
-
-        // Session 4: verify the original primary field and all three copies are back.
-        let mut radio = restart(emulated).await?;
-        let restored = read_url_pages(&mut radio).await?;
-        close(radio).await?;
-        tokio::time::sleep(PORTS_VANISH).await;
-        assert_eq!(
-            restored, original,
-            "the original primary field and all three copies are restored"
-        );
-        Ok(())
-    }
-
-    async fn identity(emulated: &EmulatedRadio) -> Result<Identity, Failure> {
-        let radio = open(emulated).await?;
-        let identity = radio.identity().cloned().ok_or("no identity")?;
-        close(radio).await?;
-        Ok(identity)
-    }
-
-    async fn exercise(emulated: &EmulatedRadio) -> TestResult {
-        let identity = identity(emulated).await?;
-        if !identity.is_write_target() {
-            return Err(format!("firmware {identity} is not a write target").into());
+    /// The main unit's firmware of each version that the environment names.
+    fn images() -> Result<Vec<Vec<u8>>, Failure> {
+        let mut files = Vec::new();
+        for name in ["TMD750_V102_RELEASE", "TMD750_V103_DECK"] {
+            if let Some(path) = env::var_os(name) {
+                files.push(FirmwareFile::open(path)?);
+            }
         }
-        let payload = build_payload(None, TEST_IP, TEST_PORT)?;
-        write_verify_and_restore(emulated, &payload).await
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TMD750_V102_RELEASE"]
-    async fn url_page_write_and_restore_on_v102() -> TestResult {
-        let Some(path) = env_path("TMD750_V102_RELEASE") else {
-            eprintln!("skipping: set TMD750_V102_RELEASE to the v1.02 firmware release");
-            return Ok(());
-        };
-        let deck = FirmwareFile::open(&path)?.read_part(Part::Deck)?;
-        let emulated = EmulatedRadio::power_on(&deck)?;
-        exercise(&emulated).await?;
-        let _storage = emulated.power_off()?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TMD750_V102_RELEASE and TMD750_V103_ZIP with TMD750_V103_KEY and TMD750_V103_PREFIX_MASK"]
-    async fn url_page_write_and_restore_on_v103() -> TestResult {
-        let Some(release_path) = env_path("TMD750_V102_RELEASE") else {
-            eprintln!("skipping: set TMD750_V102_RELEASE to the v1.02 firmware release");
-            return Ok(());
-        };
-        let Some(zip_path) = env_path("TMD750_V103_ZIP") else {
-            eprintln!("skipping: set TMD750_V103_ZIP to the v1.03 update archive");
-            return Ok(());
-        };
-        let (Ok(key), Ok(mask)) = (
-            std::env::var("TMD750_V103_KEY"),
-            std::env::var("TMD750_V103_PREFIX_MASK"),
-        ) else {
-            eprintln!("skipping: set TMD750_V103_KEY and TMD750_V103_PREFIX_MASK");
-            return Ok(());
-        };
-        let key: FirmwareKey = key.parse()?;
-        let mask: PrefixMask = mask.parse()?;
-
-        // The v1.02 release is only a sanity check that the test setup is complete.
-        let _release = FirmwareFile::open(&release_path)?;
-        let mut archive = FirmwareFile::open(&zip_path)?;
-        if archive.is_locked() {
-            archive.unlock(mask, key)?;
+        if env::var_os("TMD750_V103_DECK").is_none()
+            && let Some(path) = env::var_os("TMD750_V103_ZIP")
+        {
+            let mut archive = FirmwareFile::open(path)?;
+            if archive.is_locked() {
+                let mask = env::var("TMD750_V103_PREFIX_MASK").map_err(|_| {
+                    std::io::Error::other("TMD750_V103_ZIP is locked; set TMD750_V103_PREFIX_MASK")
+                })?;
+                let key = env::var("TMD750_V103_KEY").map_err(|_| {
+                    std::io::Error::other("TMD750_V103_ZIP is locked; set TMD750_V103_KEY")
+                })?;
+                archive.unlock(mask.parse()?, key.parse()?)?;
+            }
+            files.push(archive);
         }
-        let deck = archive.read_part(Part::Deck)?;
-        let emulated = EmulatedRadio::power_on(&deck)?;
-        exercise(&emulated).await?;
-        let _storage = emulated.power_off()?;
-        Ok(())
-    }
-
-    /// Write URL through the installer's USB path, verify it, restore it and
-    /// verify the restore in the same way the installer does.
-    async fn installer_radio_flow(deck: &[u8]) -> TestResult {
-        let emulated = EmulatedRadio::power_on(deck)?;
-        let mut ready = emulated.connect(Port::PanelUsb).await?;
-        ready.close().await?;
-        let mut radio = UsbRadio::find_with(emulated.host())?;
-        let payload = build_payload(None, TEST_IP, TEST_PORT)?;
-        let dir = tempfile::tempdir()?;
-        let write_backup = dir.path().join("write.d750");
-        let report = write_url(&mut radio, &payload, &write_backup).await?;
-        let written = read_url(&mut radio).await?;
-        assert_eq!(
-            written.primary, payload,
-            "the installer reads the payload in the primary field"
-        );
-        assert_eq!(
-            written.copies,
-            [payload.clone(), payload.clone(), payload.clone()],
-            "the installer reads the payload in all three copies"
-        );
-        let restore_backup = dir.path().join("restore.d750");
-        let _restore_report = restore_url(
-            &mut radio,
-            &report.value.original_primary_field,
-            &report.value.original_copies,
-            &restore_backup,
-        )
-        .await?;
-        let restored = read_url(&mut radio).await?;
-        assert_eq!(
-            restored.primary, report.value.original_primary_field,
-            "the installer restores the original primary field"
-        );
-        assert_eq!(
-            restored.copies, report.value.original_copies,
-            "the installer restores the original copies"
-        );
-        let _storage = emulated.power_off()?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TMD750_V102_RELEASE"]
-    async fn installer_radio_flow_on_v102() -> TestResult {
-        let Some(path) = env_path("TMD750_V102_RELEASE") else {
-            eprintln!("skipping: set TMD750_V102_RELEASE to the v1.02 firmware release");
-            return Ok(());
-        };
-        let deck = FirmwareFile::open(&path)?.read_part(Part::Deck)?;
-        installer_radio_flow(&deck).await
-    }
-
-    #[tokio::test]
-    #[ignore = "requires TMD750_V102_RELEASE and TMD750_V103_ZIP with TMD750_V103_KEY and TMD750_V103_PREFIX_MASK"]
-    async fn installer_radio_flow_on_v103() -> TestResult {
-        let Some(release_path) = env_path("TMD750_V102_RELEASE") else {
-            eprintln!("skipping: set TMD750_V102_RELEASE to the v1.02 firmware release");
-            return Ok(());
-        };
-        let Some(zip_path) = env_path("TMD750_V103_ZIP") else {
-            eprintln!("skipping: set TMD750_V103_ZIP to the v1.03 update archive");
-            return Ok(());
-        };
-        let (Ok(key), Ok(mask)) = (
-            std::env::var("TMD750_V103_KEY"),
-            std::env::var("TMD750_V103_PREFIX_MASK"),
-        ) else {
-            eprintln!("skipping: set TMD750_V103_KEY and TMD750_V103_PREFIX_MASK");
-            return Ok(());
-        };
-        let key: FirmwareKey = key.parse()?;
-        let mask: PrefixMask = mask.parse()?;
-        let _release = FirmwareFile::open(&release_path)?;
-        let mut archive = FirmwareFile::open(&zip_path)?;
-        if archive.is_locked() {
-            archive.unlock(mask, key)?;
+        if files.is_empty() {
+            eprintln!(
+                "skipped: set TMD750_V102_RELEASE, TMD750_V103_DECK, or TMD750_V103_ZIP with TMD750_V103_KEY and TMD750_V103_PREFIX_MASK"
+            );
         }
-        let deck = archive.read_part(Part::Deck)?;
-        installer_radio_flow(&deck).await
+        let images = files.iter().map(|file| Ok(file.read_part(Part::Deck)?));
+        images.collect()
+    }
+
+    /// The payload of an install that serves its files at `port`.
+    fn payload(port: u16) -> Result<String, Error> {
+        build_payload(None, [192, 0, 2, 1].into(), port)
+    }
+
+    /// A factory-new radio, and the folder of an installer.
+    struct Bench {
+        emulated: EmulatedRadio,
+        radio: TmD750<EmulatedHost>,
+        files: TempDir,
+    }
+
+    impl Bench {
+        async fn new(image: &[u8]) -> Result<Self, Failure> {
+            let emulated = EmulatedRadio::power_on(image)?;
+            // The port appears when the radio has started.
+            drop(emulated.connect(Port::PanelUsb).await?);
+            let mut radio = TmD750::find_with(emulated.host())?;
+            eprintln!("on {}", radio.wait_until_ready(START).await?);
+            Ok(Self {
+                emulated,
+                radio,
+                files: tempfile::tempdir()?,
+            })
+        }
+
+        /// The configuration of an install that adds the network `home`.
+        fn config(&self) -> Result<ResolvedConfig, Error> {
+            let config = Config {
+                state_dir: Some(self.files.path().to_owned()),
+                wlan_ssid: Some("home".to_owned()),
+                wlan_password: Some("a password".to_owned()),
+                ..Config::default()
+            };
+            config.resolve(self.files.path().join("config.toml"))
+        }
+
+        fn state_file(&self) -> PathBuf {
+            State::path(self.files.path())
+        }
+
+        /// Prepare an install that serves its files at `port`.
+        async fn prepare(
+            &mut self,
+            port: u16,
+            previous: Option<State>,
+        ) -> Result<(State, Changes), Error> {
+            let config = self.config()?;
+            self.prepare_with(&config, port, previous).await
+        }
+
+        async fn prepare_with(
+            &mut self,
+            config: &ResolvedConfig,
+            port: u16,
+            previous: Option<State>,
+        ) -> Result<(State, Changes), Error> {
+            let key = SshKey {
+                private_path: PathBuf::from("/tmp/key"),
+                public_path: PathBuf::from("/tmp/key.pub"),
+                public_key: "ssh-ed25519 AAAA".to_owned(),
+                fingerprint: "SHA256:key".to_owned(),
+            };
+            prepare(&mut self.radio, config, &key, &payload(port)?, previous).await
+        }
+
+        /// Put the URL of `state` back.
+        async fn restore(&mut self, state: &mut State) -> Result<Changes, Error> {
+            restore(&mut self.radio, state, self.files.path()).await
+        }
+
+        /// Change settings as a user would, before the installer comes.
+        async fn change(&mut self, changes: impl IntoIterator<Item = Change> + Send) -> TestResult {
+            let backup = self.files.path().join("before-the-test.d750");
+            let _report = self.radio.change_settings(backup, changes).await?;
+            Ok(())
+        }
+
+        /// The settings of all profiles, the channels, the lists and the Wi-Fi
+        /// networks.
+        async fn memory(&mut self) -> Result<Configuration, Failure> {
+            let regions = [regions::menu_regions(), AccessPointList::regions()].concat();
+            Ok(self.radio.read_memory(&regions).await?)
+        }
+
+        /// How often the radio has started, once it answers.
+        async fn starts(&mut self) -> Result<u32, Failure> {
+            let _identity = self.radio.wait_until_ready(START).await?;
+            Ok(self.emulated.starts()?)
+        }
+    }
+
+    /// Check that a radio holds `expected` and nothing else.
+    fn assert_holds(found: &Configuration, expected: &Configuration, what: &str) -> TestResult {
+        let settings = Settings::new(expected.clone())?;
+        let differences = settings.differences(&Settings::new(found.clone())?);
+        assert_eq!(differences, [], "{what}");
+        assert!(found == expected, "{what}: a byte outside of the settings");
+        Ok(())
+    }
+
+    /// The change that stores `url` in `setting` of `profile`, by the library alone.
+    fn url_change(setting: Setting, profile: Profile, url: &str) -> Result<Change, Failure> {
+        let change = setting.to(url)?;
+        Ok(change.in_profile(profile).allow_shell_commands())
+    }
+
+    /// Prepare an install on a radio that uses the URL in `setting` of `profile`,
+    /// and restore that URL. The radio holds the plan then, and else what it held
+    /// before.
+    async fn prepare_and_restore(
+        bench: &mut Bench,
+        setting: Setting,
+        profile: Profile,
+    ) -> TestResult {
+        let before = bench.memory().await?;
+        let settings = Settings::new(before.clone())?;
+        let original = settings.get_in(setting, profile);
+        assert!(settings.get(Setting::Wlan).is_off(), "there is work to do");
+
+        let config = bench.config()?;
+        let starts = bench.starts().await?;
+        let plan = check(&mut bench.radio, &config).await?;
+        assert_eq!(bench.starts().await?, starts + 1, "check: one session");
+        assert!(plan.is_ready(), "ready: {:?}", plan.blockers);
+        let mut planned = before.clone();
+        planned.change_settings(plan.changes)?;
+        let network = plan.network.ok_or("no network is planned")?;
+        network.list.store(&mut planned)?;
+        assert_holds(&bench.memory().await?, &before, "check writes nothing")?;
+
+        let starts = bench.starts().await?;
+        let (mut state, changes) = bench.prepare(8000, None).await?;
+        assert_eq!(bench.starts().await?, starts + 1, "prepare: one session");
+        assert_eq!(state.url.original, original.as_str(), "the original URL");
+        assert_eq!(State::load(&bench.state_file())?, state, "saved");
+        let backup = changes.backup.ok_or("no backup")?;
+        assert_eq!(state.backup_files, [backup.display().to_string()], "backup");
+        assert!(backup.is_file(), "the backup exists");
+        let found = bench.memory().await?;
+        let mut expected = planned.clone();
+        expected.change_settings([url_change(setting, profile, &payload(8000)?)?])?;
+        assert_holds(&found, &expected, "the plan and the payload")?;
+        let settings = Settings::new(found)?;
+        assert_eq!(UrlSlot::in_use(&settings)?, state.url.slot, "still in use");
+        assert!(settings.get(Setting::Wlan).is_on(), "in the profile in use");
+
+        let starts = bench.starts().await?;
+        let _changes = bench.restore(&mut state).await?;
+        assert_eq!(bench.starts().await?, starts + 1, "restore: one session");
+        assert_eq!(state.url.payload, None, "the payload is gone");
+        assert_eq!(state.backup_files.len(), 2, "a backup of each session");
+        assert_eq!(State::load(&bench.state_file())?, state, "saved");
+        assert_holds(&bench.memory().await?, &planned, "the plan alone")
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn a_factory_new_radio_is_prepared_and_restored() -> TestResult {
+        for image in images()? {
+            let mut bench = Bench::new(&image).await?;
+            prepare_and_restore(&mut bench, Setting::ReflectorHostsUrl, Profile::PmOff).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn the_second_url_of_another_profile_is_prepared_and_restored() -> TestResult {
+        for image in images()? {
+            let mut bench = Bench::new(&image).await?;
+            let in_pm1 = [
+                Setting::ReflectorHostsUrl2.to(URL)?,
+                Setting::ReflectorHostsUrlSelect.to("2")?,
+            ];
+            let in_pm1 = in_pm1.map(|change| change.in_profile(Profile::Pm1));
+            let to_pm1 = [Setting::ActiveProfile.to("PM1")?];
+            bench.change(to_pm1.into_iter().chain(in_pm1)).await?;
+            prepare_and_restore(&mut bench, Setting::ReflectorHostsUrl2, Profile::Pm1).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn a_blocked_install_writes_nothing() -> TestResult {
+        for image in images()? {
+            let mut bench = Bench::new(&image).await?;
+            let direct = Setting::DvGatewayMode.to("Direct Mode")?;
+            bench.change([direct]).await?;
+            let before = bench.memory().await?;
+            let mut config = bench.config()?;
+            config.wlan_ssid = None;
+            config.wlan_password = None;
+            let result = bench.prepare_with(&config, 8000, None).await;
+            let Err(Error::NotReady { blockers }) = result else {
+                return Err(format!("not blocked: {result:?}").into());
+            };
+            assert!(
+                matches!(blockers.as_slice(), [gateway, network]
+                    if gateway.contains("Menu 650") && network.contains("Menu 711")),
+                "the gateway is on, and there is no network: {blockers:?}"
+            );
+            assert_holds(&bench.memory().await?, &before, "nothing was written")?;
+            assert!(!bench.state_file().exists(), "no state");
+            let backups = fs::read_dir(bench.files.path().join("backups"))?;
+            assert_eq!(backups.count(), 0, "no backup");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn a_payload_is_never_taken_for_the_original_url() -> TestResult {
+        for image in images()? {
+            let mut bench = Bench::new(&image).await?;
+            bench.change([Setting::ReflectorHostsUrl.to(URL)?]).await?;
+            let (first, _changes) = bench.prepare(8000, None).await?;
+            let (second, changes) = bench.prepare(9000, Some(first)).await?;
+            assert_eq!(second.url.original, URL, "the state knows it");
+            assert!(changes.backup.is_some(), "another payload: {changes:?}");
+            assert_eq!(second.backup_files.len(), 2, "both backups");
+            let (second, changes) = bench.prepare(9000, Some(second)).await?;
+            assert_eq!(second.url.original, URL, "still");
+            assert_eq!(changes.backup, None, "the radio holds all of it");
+            assert_eq!(second.backup_files.len(), 2, "no other backup");
+            assert_eq!(
+                State::load(&bench.state_file())?,
+                second,
+                "saved without a backup"
+            );
+
+            fs::remove_file(bench.state_file())?;
+            assert!(!bench.state_file().exists(), "no state file");
+            let (mut unknown, changes) = bench.prepare(9001, None).await?;
+            assert_eq!(unknown.url.original, factory_url(), "no state knows it");
+            assert!(
+                changes
+                    .notes
+                    .iter()
+                    .any(|note| note.contains("factory URL")),
+                "the user is told: {changes:?}"
+            );
+            let slot = unknown.url.slot;
+            let held = read_url(&mut bench.radio, slot).await?;
+            assert_eq!(held, payload(9001)?, "the payload");
+            let _changes = bench.restore(&mut unknown).await?;
+            let held = read_url(&mut bench.radio, slot).await?;
+            assert_eq!(held, factory_url(), "the factory URL");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn a_state_of_version_1_puts_its_url_back() -> TestResult {
+        for image in images()? {
+            let mut bench = Bench::new(&image).await?;
+            let in_pm_off = |url: &str| url_change(Setting::ReflectorHostsUrl, Profile::PmOff, url);
+            let to_pm1 = Setting::ActiveProfile.to("PM1")?;
+            bench.change([in_pm_off(&payload(8000)?)?, to_pm1]).await?;
+            let mut expected = bench.memory().await?;
+            expected.change_settings([in_pm_off(URL)?])?;
+
+            let version_1 = json!({
+                "version": 1,
+                "installed_at": "20261225T170304Z",
+                "radio": {
+                    "model": "TM-D750",
+                    "firmware": "1.03",
+                    "radio_type": "K,2,1",
+                    "ip": null,
+                    "mac": null
+                },
+                "key_path": "/tmp/key",
+                "public_key": "ssh-ed25519 AAAA",
+                "original_primary_field": URL,
+                "original_copies": ["", "", ""],
+                "injected_payload": payload(8000)?,
+                "backup_files": ["url-write-1.d750"],
+                "installed_files": [],
+                "p19_backup_dir": null,
+                "original_passwd": null,
+                "added_files": [],
+                "host_key_fingerprint": null
+            });
+            fs::write(bench.state_file(), version_1.to_string())?;
+            let mut state = State::load(&bench.state_file())?;
+            let changes = bench.restore(&mut state).await?;
+            assert_holds(&bench.memory().await?, &expected, "the URL of PM Off")?;
+            let names_backup = |note: &String| note.ends_with("url-write-1.d750");
+            assert!(
+                changes.notes.iter().any(names_backup),
+                "the other lists: {changes:?}"
+            );
+            assert_eq!(State::load(&bench.state_file())?, state, "saved");
+            assert_eq!(state.url.payload, None, "the payload is gone");
+        }
+        Ok(())
+    }
+
+    /// The state is saved first, then the backup, which fails here.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    #[ignore = "requires the firmware of a TM-D750"]
+    async fn the_earlier_state_comes_back_when_nothing_was_written() -> TestResult {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::path::Path;
+
+        use kenwood_tmd750::tm_d750::Written;
+
+        fn allow(dir: &Path, mode: u32) -> std::io::Result<()> {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+        }
+
+        for image in images()? {
+            if is_root() {
+                eprintln!("skipped: root can write a 0o500 directory");
+                return Ok(());
+            }
+            let mut bench = Bench::new(&image).await?;
+            let (first, _changes) = bench.prepare(8000, None).await?;
+            let before = bench.memory().await?;
+            let backups = bench.files.path().join("backups");
+            for previous in [Some(first), None] {
+                if previous.is_none() {
+                    fs::remove_file(bench.state_file())?;
+                }
+                allow(&backups, 0o500)?;
+                let result = bench.prepare(9000, previous.clone()).await;
+                allow(&backups, 0o700)?;
+                let Err(Error::Radio(error)) = result else {
+                    return Err(format!("no failed call: {result:?}").into());
+                };
+                assert_eq!(error.written(), Written::Nothing, "{error}");
+                let state = State::load(&bench.state_file()).ok();
+                assert_eq!(state, previous, "as if it had not been called");
+            }
+            assert_holds(&bench.memory().await?, &before, "nothing was written")?;
+        }
+        Ok(())
     }
 }

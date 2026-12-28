@@ -1,7 +1,7 @@
 # Recovery
 
-This page covers restoring the XLX reflector hosts URL, removing installed
-files and recovering from failures. Restoring the URL leaves other settings
+This page covers restoring the reflector hosts URL, removing installed files
+and recovering from failures. Restoring the URL leaves other settings
 unchanged. [Uninstall](#uninstall) has limits on previously modified radios.
 Neither `restore-url` nor `uninstall` returns the radio to factory condition.
 
@@ -9,6 +9,7 @@ Neither `restore-url` nor `uninstall` returns the radio to factory condition.
 
 | Situation | First action |
 | --- | --- |
+| Radio stops answering while its memory is read | Turn it off and on, and WLAN (Menu 710) off; then run the command again |
 | URL points at the laptop | `tmd750-linux restore-url` |
 | Want to remove SSH access | `tmd750-linux uninstall` |
 | SSH fails after a reboot | Wait for the microphone LEDs to turn off, press power if needed, then run `tmd750-linux status` |
@@ -36,11 +37,10 @@ writing it to the radio. A full import can replace unrelated settings.
 An export generated from a partial read can contain `0xFF`
 [filler bytes](testing.md#independent-usb-backup) in unread regions.
 
-## Restore the XLX URL
+## Restore the reflector hosts URL
 
-The installer saves the original XLX reflector hosts URL bytes before writing
-the temporary URL. It restores them automatically after a successful install
-and tries to restore them on failure.
+The installer saves the original URL before it writes the temporary one. It
+restores it at the end of an install, and tries to when a step fails.
 
 **With the tool (preferred).** Connect the radio by USB and run:
 
@@ -48,50 +48,77 @@ and tries to restore them on failure.
 tmd750-linux restore-url
 ```
 
-The command reads the saved primary page bytes and the three copy strings
-from the `state.json` file, saves a `.d750` backup in the state directory,
-writes them over MCP, reads them back and reports the restored values. The
-radio restarts when the programming session exits. Use `--state-dir` if you
-installed with a custom state directory, and `--port` if the USB port is not
-found automatically.
+The command puts the URL that `state.json` names back into the profile it was
+taken from, and saves what the radio held in `backups/before-restore-*.d750`.
+The radio starts again. When the URL is back already, the command says so and
+does not need the radio. Use `--state-dir` if you installed with a custom state
+directory, and `--port` if the USB port is not found automatically.
 
-**From the radio menu.** If the state file is gone, open the radio's menu,
-find the Reflector Hosts URL field in the PM Off profile menu and enter the
-original URL. The field is 96 bytes and accepts printable ASCII. The original
-value is the XLX reflector hosts URL you used before installing.
+**Without the state file.** Run `tmd750-linux install` again. It recognizes the
+temporary URL and restores the factory one at the end:
+
+```text
+https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt
+```
+
+The radio's menus have no entry for the URL. For another one, use `tmd750-repl`
+from the [`kenwood`](https://github.com/swiftraccoon/kenwood) repository. There
+the setting is `Reflector Hosts URL`, or `Reflector Hosts URL 2` when
+`Reflector Hosts URL Number` is 2; the program takes the profile in use.
 
 **From a `.d750` backup.** The `backups` folder in the state directory can
-hold several `.d750` files. [Choose a backup](#choosing-a-backup) made before
-the first change you want to undo. If only the URL needs correction, use the
-saved value to restore that field and avoid importing the whole configuration.
+hold several `.d750` files. The `before-install-*.d750` of the first install
+holds the original URL; a `before-restore-*.d750` holds the temporary one.
+Importing a whole file changes other settings too; see
+[Choosing a backup](#choosing-a-backup).
 
-**Check the result.** Run `tmd750-linux status`; it reports the URL field and
-copies and whether they match the original.
+**Check the result.** `tmd750-linux status` says whether the URL matches the
+original.
 
 ## Host-file injection recovery
 
 The installer's root command channel comes from the radio's own XLX host
-download. You can use the same trick manually when the USB port or the
-installer is unavailable, as long as the radio is on Wi-Fi and can reach a
-computer or server.
+download. You can use it by hand when SSH does not work, as long as the radio
+answers on USB, is on Wi-Fi and can reach a computer or server.
 
 1. Start a small HTTP server on a computer on the same LAN. Serve a minimal
    XLX host file (for example `XLX001,127.0.0.1`), a script at `/p`, and a
    command at `/cmd`.
-2. In the radio's menu, set the Reflector Hosts URL to a payload that fits in
-   96 bytes, for example:
+2. Choose a payload that fits in 96 bytes, for example:
 
    ```text
    http://192.168.1.10:8000/x;wget -qO /tmp/p http://192.168.1.10:8000/p;. /tmp/p
    ```
 
-3. Restart the radio or restart `ircddbgatewayd` so it downloads the host
-   file. A radio restart follows the QuickBoot behavior described above. The
-   `;` chain fetches and sources `/p` as root.
+   Turn WLAN (Menu 710) off. Make a backup with `tmd750-repl`, and store the
+   payload as the [URL in use](#restore-the-reflector-hosts-url). A URL with a
+   `;` needs `--allow-shell-commands`:
+
+   ```sh
+   tmd750-repl --port PORT mcp backup --output backup-01
+   tmd750-repl --port PORT \
+     mcp settings apply --backup backup-01/report.json --apply \
+     --allow-shell-commands "Reflector Hosts URL=PAYLOAD"
+   ```
+
+3. Turn WLAN on. Restart the radio or restart `ircddbgatewayd` so it downloads
+   the host file. A radio restart follows the QuickBoot behavior described
+   above. The `;` chain fetches and sources `/p` as root.
 4. Use the script to run the commands you need, such as
    `systemctl status dropbear.service`, `cat /etc/passwd`,
    `e2fsck -fn` or copying files from a backup.
-5. Restore the original URL when you are done.
+5. When you are done, turn WLAN off again and restore the original URL with a
+   new backup. `tmd750-linux restore-url` does not know a URL that you stored by
+   hand. The first backup has the original one:
+
+   ```sh
+   tmd750-repl mcp settings show \
+     --backup backup-01/report.json "Reflector Hosts URL"
+   tmd750-repl --port PORT mcp backup --output backup-02
+   tmd750-repl --port PORT \
+     mcp settings apply --backup backup-02/report.json --apply \
+     "Reflector Hosts URL=ORIGINAL-URL"
+   ```
 
 This is the same mechanism the installer uses; see
 [How it works](how-it-works.md#the-temporary-url-and-command-injection). The
@@ -129,8 +156,7 @@ Typical repairs:
   the unit and drop-in files.
 - **Root home wrong:** edit `/etc/passwd` so the `root:` line ends with
   `/etc/dropbear/home`, or restore the backup.
-- **URL wrong:** edit the Reflector Hosts URL in the menu, or use
-  `restore-url` over USB later.
+- **URL wrong:** run `tmd750-linux restore-url` over USB.
 - **p19 damaged:** see the next sections.
 
 The serial console is root-equivalent access. Anyone with physical access to
@@ -141,8 +167,8 @@ the radio and the console can log in; see [Security](security.md).
 The installer keeps backups in two places:
 
 - **On your computer:** the state directory holds `state.json`, the `backups`
-  folder with `.d750` MCP backups, and the dedicated `known_hosts` file. It
-  does not hold copies of the p19 files.
+  folder with `.d750` backups of the radio's settings, and the dedicated
+  `known_hosts` file. It does not hold copies of the p19 files.
 - **On the radio:** before writing, the installer saves the existing p19 files
   (`/etc/passwd`, `/etc/shadow`, existing `/etc/dropbear` files, the unit, the
   wants symlink, the drop-in, `armhf.conf`, `ld.so.cache` and
@@ -239,7 +265,8 @@ the panel switches; avoid power loss during the update. See
 
 ## Uninstall
 
-**With the tool.** Connect the radio by USB and run:
+**With the tool.** Connect the radio by USB unless the original URL is back
+already, and run:
 
 ```sh
 tmd750-linux uninstall
@@ -248,14 +275,14 @@ tmd750-linux uninstall
 The uninstaller removes the installed files, unit, drop-in and wants link,
 restores `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` from the saved
 originals, removes `armhf.conf` and the files it added (`/etc/shadow`,
-`ld.so.cache`), restores the original URL from the state, and stops Dropbear
-last. Stopping Dropbear last lets the SSH session running the cleanup finish
-before the service cgroup is stopped. It saves the cleanup state before
-restoring the URL, so a failed URL restore does not lose the cleanup result.
-The command prints the removed paths, the restored URL, and whether passwd was
-restored. Your private key stays on your computer. The dedicated `known_hosts`
-file in the state directory is removed when SSH cleanup succeeds, so the next
-install accepts a new host key.
+`ld.so.cache`), and stops Dropbear last. Stopping Dropbear last lets the SSH
+session running the cleanup finish before the service cgroup is stopped. Then
+it restores the original URL, unless that is done already. It saves the cleanup
+state before that, so a failed URL restore does not lose the cleanup result.
+The command prints the removed paths and whether passwd was restored. Your
+private key stays on your computer. The dedicated `known_hosts` file in the
+state directory is removed when SSH cleanup succeeds, so the next install
+accepts a new host key.
 
 On a radio that was already modified before the installer ran, the saved
 `/etc/passwd` is the already-edited file; `uninstall` restores that, so root's
@@ -292,7 +319,8 @@ Dropbear from an SSH session that runs under its service cgroup can kill the
 shell before the remaining commands run; `--no-block` lets the command return
 before the session is torn down. Remove `/etc/shadow` and `/etc/ld.so.cache`
 only if the installer added them and the backups show they were not present
-before. Restore the XLX URL as described above. Reboot the radio when done.
+before. Restore the reflector hosts URL as described above. Reboot the radio
+when done.
 
 ## Lost or changed SSH key
 

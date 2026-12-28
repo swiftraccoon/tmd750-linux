@@ -3,7 +3,6 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
-use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;
@@ -37,6 +36,15 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Remove every `TMD750_LINUX_*` variable from a child command.
+fn clear_tmd_env(command: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("TMD750_LINUX_") {
+            let _ = command.env_remove(key);
+        }
+    }
 }
 
 fn assert_success(output: &Output) {
@@ -547,16 +555,70 @@ fn config_init_rejects_a_directory_and_conflicting_flags() {
     );
 }
 
+/// The state of an install whose URL is back and whose files are removed.
+const RESTORED_STATE: &str = r#"{
+    "version": 2,
+    "installed_at": "20261225T170304Z",
+    "radio": {
+        "model": "TM-D750", "firmware": "1.03", "radio_type": "K,2,1", "ip": null, "mac": null
+    },
+    "key_path": "/tmp/key",
+    "ssh_port": 22,
+    "public_key": "ssh-ed25519 AAAA",
+    "url": {
+        "profile": "PM Off", "number": 1, "original": "https://example.com/", "payload": null
+    },
+    "backup_files": [],
+    "installed_files": [],
+    "p19_backup_dir": null,
+    "original_passwd": null,
+    "added_files": [],
+    "host_key_fingerprint": null
+}"#;
+
+#[test]
+fn restore_url_and_uninstall_need_no_radio_when_the_url_is_back() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = |name: &str| temporary.path().join(name).display().to_string();
+    fs::write(path("config.toml"), "").unwrap();
+    fs::write(path("state.json"), RESTORED_STATE).unwrap();
+    for command in ["restore-url", "uninstall"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tmd750-linux"));
+        let _ = child
+            .args(["--config", &path("config.toml"), command])
+            .args(["--state-dir", &path("")])
+            // Were it to look for a radio, it would fail at this port.
+            .args(["--port", &path("no-port")]);
+        clear_tmd_env(&mut child);
+        let output = child.output().unwrap();
+        assert_success(&output);
+        let text = stdout(&output);
+        assert!(
+            text.contains("back in the radio already"),
+            "{command} says why: {text}"
+        );
+    }
+}
+
 #[test]
 fn restore_url_ignores_unrelated_invalid_environment_values() {
     let temporary = tempfile::tempdir().unwrap();
     let state = temporary.path().join("state");
-    let output = Command::new(env!("CARGO_BIN_EXE_tmd750-linux"))
-        .args(["restore-url", "--state-dir", state.to_str().unwrap()])
+    let config = temporary.path().join("config.toml");
+    fs::write(&config, "").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tmd750-linux"));
+    let _ = child.args([
+        "--config",
+        config.to_str().unwrap(),
+        "restore-url",
+        "--state-dir",
+        state.to_str().unwrap(),
+    ]);
+    clear_tmd_env(&mut child);
+    let _ = child
         .env("TMD750_LINUX_SSH_PORT", "not-a-port")
-        .env("TMD750_LINUX_TIMEOUT_SECONDS", "not-a-number")
-        .output()
-        .unwrap();
+        .env("TMD750_LINUX_TIMEOUT_SECONDS", "not-a-number");
+    let output = child.output().unwrap();
     assert_eq!(
         output.status.code(),
         Some(1),

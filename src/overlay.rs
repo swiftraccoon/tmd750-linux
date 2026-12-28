@@ -8,8 +8,10 @@
 //! the WLAN drop-in that starts Dropbear after the panel restarts the WLAN
 //! service, the panel profile guard, and the `ld.so` parity files.
 
-use tmd750_panel::profile::HEAD_PROFILE as PANEL_HEAD_PROFILE;
-use tmd750_panel::services::{DROPBEAR_AUTHORIZED_KEYS, DROPBEAR_UNIT};
+pub use tmd750_panel::profile::HEAD_PROFILE;
+pub use tmd750_panel::services::{
+    DROPBEAR_AUTHORIZED_KEYS as AUTHORIZED_KEYS_PARITY, DROPBEAR_UNIT as UNIT,
+};
 
 use crate::error::{Error, Result};
 
@@ -23,16 +25,12 @@ pub const DROPBEAR_LIB_DIR: &str = "/etc/dropbear/lib";
 pub const DROPBEAR_HOME: &str = "/etc/dropbear/home";
 /// Root's working `authorized_keys` path for the p19 Dropbear.
 pub const AUTHORIZED_KEYS: &str = "/etc/dropbear/home/.ssh/authorized_keys";
-/// The `authorized_keys` path that matches the verified p19 layout.
-pub const AUTHORIZED_KEYS_PARITY: &str = DROPBEAR_AUTHORIZED_KEYS;
 /// The Ed25519 host key that `dropbear -R` generates when it is missing.
 pub const HOST_KEY: &str = "/etc/dropbear/dropbear_ed25519_host_key";
 /// The password file on the overlay.
 pub const PASSWD: &str = "/etc/passwd";
 /// The shadow file on the overlay.
 pub const SHADOW: &str = "/etc/shadow";
-/// The Dropbear systemd unit.
-pub const UNIT: &str = DROPBEAR_UNIT;
 /// The directory that holds the wants symlinks.
 pub const WANTS_DIR: &str = "/etc/systemd/system/multi-user.target.wants";
 /// The wants symlink for the Dropbear unit.
@@ -47,12 +45,8 @@ pub const ARMHF_CONF_DIR: &str = "/etc/ld.so.conf.d";
 pub const ARMHF_CONF: &str = "/etc/ld.so.conf.d/armhf.conf";
 /// The dynamic linker cache on the overlay.
 pub const LD_SO_CACHE: &str = "/etc/ld.so.cache";
-/// The login profile script that starts the panel program.
-pub const HEAD_PROFILE: &str = PANEL_HEAD_PROFILE;
 /// The backup name of the login profile script on p19.
 pub const HEAD_PROFILE_BACKUP: &str = "ex5240-head.sh";
-/// The overlay upper directory inside p19.
-pub const UPPER_DIR: &str = "/mnt/upper";
 /// Root's home directory in the edited password file.
 pub const ROOT_HOME: &str = DROPBEAR_HOME;
 /// Mode of ordinary overlay files.
@@ -285,7 +279,6 @@ daemon:x:2:2:daemon:/sbin:/sbin/nologin
         assert_eq!(ARMHF_CONF_DIR, "/etc/ld.so.conf.d", "ld.so.conf.d");
         assert_eq!(ARMHF_CONF, "/etc/ld.so.conf.d/armhf.conf", "armhf.conf");
         assert_eq!(LD_SO_CACHE, "/etc/ld.so.cache", "ld.so.cache");
-        assert_eq!(UPPER_DIR, "/mnt/upper", "overlay upper dir");
         assert_eq!(ROOT_HOME, "/etc/dropbear/home", "root home");
         assert_eq!(MODE_FILE, 0o644, "ordinary file mode");
         assert_eq!(MODE_KEY, 0o600, "key file mode");

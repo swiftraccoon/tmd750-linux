@@ -1,9 +1,9 @@
 //! Install, status, uninstall and URL restore flows.
 //!
-//! [`install`] finds the radio on USB, writes a temporary reflector hosts URL
-//! that starts a root command channel, installs Dropbear and the SSH key on the
-//! persistent p19 overlay, restores the URL and verifies SSH before and after a
-//! reboot. [`status`], [`uninstall`] and [`restore_url`] inspect or undo the
+//! [`install`] stores a temporary reflector hosts URL in the radio that starts a
+//! root command channel, installs Dropbear and the SSH key on the persistent p19
+//! overlay, restores the URL and verifies SSH before and after a reboot.
+//! [`status`], [`uninstall`] and [`restore_url`] inspect or undo the
 //! installation.
 
 use std::fs;
@@ -12,19 +12,21 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cli_console::{aeprintln, aprintln};
-use kenwood_tmd750::memory::{AccessPoint, AccessPointList, AccessPointSecurity};
-use kenwood_tmd750::{Change, Setting, Settings, UsbRadio};
+use kenwood_tmd750::tm_d750::Written;
+use kenwood_tmd750::{Identity, TmD750};
+use tmd750_panel::overlay::Overlay;
 
 use crate::bundle;
-use crate::config::{HostKeyMode, ResolvedConfig, WlanSecurity};
+use crate::config::{HostKeyMode, ResolvedConfig};
 use crate::error::{Error, Result};
 use crate::key::{self, SshKey};
 use crate::overlay;
-use crate::radio::{self, RadioIdentity, UrlState};
+use crate::plan::Plan;
+use crate::radio::{self, Changes};
 use crate::server::RadioServer;
 use crate::shell;
 use crate::ssh::{self, SshTarget};
-use crate::state::{self, RadioRecord, State};
+use crate::state::{self, State};
 use crate::url;
 
 /// Iteration bound of the `/p` command loop.
@@ -46,24 +48,8 @@ fn reboot_timeout(timeout: Duration) -> Duration {
 const MIN_FREE_KIB: u64 = 4096;
 /// `mDNS` name of the radio.
 const MDNS_NAME: &str = "stm32mp1-ex5240.local";
-/// Default Menu 651 MY callsign written when the radio has none.
-const DEFAULT_MY_CALLSIGN: &str = "N0CALL A";
-/// Default Menu 660 gateway callsign derived from the default MY callsign.
-const DEFAULT_GATEWAY_CALLSIGN: &str = "N0CALL B";
-/// Default Menu 661 repeater server written when the radio has none.
-const DEFAULT_REPEATER_SERVER: &str = "dstargateway.org";
-/// Default Menu 662 gateway type written when the radio value is unrecognized.
-const DEFAULT_GATEWAY_TYPE: &str = "Global";
-/// Default Menu 986 gateway interface written when the radio value is unrecognized.
-const DEFAULT_GATEWAY_INTERFACE: &str = "USB (Panel)";
-/// Menu 664 value needed to fetch the reflector hosts URL from the internet.
-const REFLECTOR_HOSTS_AUTO_UPDATE: &str = "Auto Update";
-/// Menu 710 value needed for the WLAN connection.
-const WLAN_ON: &str = "On";
-/// Menu 980 value needed for USB serial and audio.
-const USB_FUNCTION_COM_AF: &str = "COM+AF In/Out";
-/// Gateway callsign suffixes accepted by the radio, in order.
-const GATEWAY_SUFFIXES: &[u8] = b"ABCDEFHJKLMNOPQRTUVWXYZ";
+/// Said when the state names no payload.
+const URL_IS_BACK: &str = "The original reflector hosts URL is back in the radio already";
 
 /// What an install did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,11 +75,9 @@ pub struct InstallReport {
 /// What a status check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReport {
-    /// The radio identity and USB port, when the radio answered.
-    pub radio: Option<RadioIdentity>,
-    /// The current reflector hosts URL field and copies, when read.
-    pub url: Option<UrlState>,
-    /// Whether the current URL matches the original saved in the state.
+    /// Which radio answered on USB, when one did.
+    pub radio: Option<Identity>,
+    /// Whether the radio holds the original reflector hosts URL, when known.
     pub url_matches_original: Option<bool>,
     /// The private SSH key path.
     pub key_path: PathBuf,
@@ -114,8 +98,6 @@ pub struct StatusReport {
 pub struct UninstallReport {
     /// Paths removed from the radio.
     pub removed: Vec<String>,
-    /// Whether the original reflector hosts URL was restored.
-    pub url_restored: bool,
     /// Whether `/etc/passwd` was restored from the backup.
     pub passwd_restored: bool,
 }
@@ -123,23 +105,10 @@ pub struct UninstallReport {
 /// What a URL restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReport {
-    /// The restored primary URL field.
-    pub restored_primary: String,
-    /// The restored three URL copies.
-    pub restored_copies: [String; 3],
+    /// The original reflector hosts URL, which the radio holds again.
+    pub url: String,
     /// The `.d750` backup file, when the radio changed.
     pub backup_file: Option<PathBuf>,
-}
-
-/// What a read-only check of the radio's D-STAR and WLAN settings found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckReport {
-    /// Whether the radio is ready for install without blockers.
-    pub ready: bool,
-    /// The settings and access-point changes that install would make.
-    pub changes: Vec<String>,
-    /// The conditions that prevent install.
-    pub blockers: Vec<String>,
 }
 
 /// Numbered progress lines for the installer.
@@ -166,6 +135,19 @@ impl Progress {
         debug_assert!(self.step > 0, "detail printed before the first step");
         aprintln!("   {message}");
     }
+
+    /// Print the next step, for which the radio starts again.
+    fn begin_session(&mut self, message: &str) {
+        self.begin(message);
+        self.detail("The radio stops receiving for about half a minute and then starts again");
+    }
+
+    /// Print what a step changed in the radio.
+    fn changes(&self, changes: &Changes) {
+        for line in changes.lines() {
+            self.detail(&line);
+        }
+    }
 }
 
 /// The result of the install steps after the URL write.
@@ -184,14 +166,15 @@ struct InstallOutcome {
 ///
 /// # Errors
 ///
-/// Returns an error when the radio is not found or not writable, when the URL
-/// write or a radio command fails, when SSH cannot be verified before the
-/// reboot, or when the state cannot be saved. After the URL write, the original
-/// URL is restored on a best-effort basis before the error is returned.
+/// Returns an error when the radio is not found or not ready, when the URL write
+/// or a radio command fails, when SSH cannot be verified before the reboot, or
+/// when the state cannot be saved. After the URL write, the original URL is
+/// restored on a best-effort basis before the error is returned.
 pub async fn install(config: &ResolvedConfig) -> Result<InstallReport> {
     bundle::verify()?;
+    let state_path = State::path(&config.state_dir);
+    let previous = load_state(&state_path)?;
     let mut progress = Progress::new();
-    let (mut radio, identity) = prepare_radio(config, &mut progress).await?;
     progress.begin("Selecting the laptop IPv4 address");
     let laptop_ip = config.laptop_ip.map_or_else(ssh::default_ipv4, Ok)?;
     progress.detail(&format!("Laptop IPv4 address: {laptop_ip}"));
@@ -202,22 +185,12 @@ pub async fn install(config: &ResolvedConfig) -> Result<InstallReport> {
     let ssh_key = key::load_or_generate(&config.identity)?;
     progress.detail(&format!("Public key fingerprint: {}", ssh_key.fingerprint));
     let (server, payload) = prepare_server(config, &ssh_key, laptop_ip, &mut progress)?;
-    let written = write_url_and_state(
-        config,
-        &mut radio,
-        &ssh_key,
-        &identity,
-        &payload,
-        &mut progress,
-    )
-    .await?;
-    let WrittenState {
-        mut state,
-        state_path,
-        backups_dir,
-        original_primary,
-        original_copies,
-    } = written;
+    let (mut radio, _identity) = find_radio(config, &mut progress).await?;
+    progress.begin_session("Storing the settings and the temporary reflector hosts URL");
+    let prepared = radio::prepare(&mut radio, config, &ssh_key, &payload, previous).await;
+    let (mut state, changes) = prepared.inspect_err(advise_restore)?;
+    progress.changes(&changes);
+    progress.detail(&format!("State saved: {}", state_path.display()));
 
     let known_hosts = known_hosts_path(config);
     let outcome = {
@@ -228,10 +201,7 @@ pub async fn install(config: &ResolvedConfig) -> Result<InstallReport> {
             ssh_key: &ssh_key,
             state: &mut state,
             state_path: &state_path,
-            backups_dir: &backups_dir,
             known_hosts: &known_hosts,
-            original_primary: &original_primary,
-            original_copies: &original_copies,
             progress,
         };
         steps.run().await
@@ -239,16 +209,9 @@ pub async fn install(config: &ResolvedConfig) -> Result<InstallReport> {
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            let error = restore_after_failure(
-                &mut radio,
-                &mut state,
-                &state_path,
-                &backups_dir,
-                &original_primary,
-                &original_copies,
-                error,
-            )
-            .await;
+            aeprintln!();
+            aeprintln!("Install failed: {error}");
+            restore_best_effort(&mut radio, &mut state, &config.state_dir).await;
             server.quit();
             server.shutdown();
             return Err(error);
@@ -286,510 +249,47 @@ pub async fn install(config: &ResolvedConfig) -> Result<InstallReport> {
     })
 }
 
-/// The planned D-STAR and WLAN configuration changes for a radio.
-#[derive(Debug, Clone)]
-struct RadioPlan {
-    /// The setting changes to apply.
-    changes: Vec<Change>,
-    /// The updated access-point list, when Menu 711 changes.
-    access_points: Option<AccessPointList>,
-    /// Human-readable descriptions of every planned change.
-    descriptions: Vec<String>,
-    /// Conditions that prevent the install.
-    blockers: Vec<String>,
-}
-
-/// Check the radio's D-STAR and WLAN settings without writing anything.
-///
-/// Prints the planned changes and blockers and returns the report.
+/// Read the radio and print what an install would change. Nothing is written.
 ///
 /// # Errors
 ///
 /// Returns an error when the radio is not found or cannot be read.
-pub async fn check(config: &ResolvedConfig) -> Result<CheckReport> {
+pub async fn check(config: &ResolvedConfig) -> Result<Plan> {
     let mut progress = Progress::new();
-    progress.begin("Reading the radio's D-STAR and WLAN settings");
-    let mut radio = radio::find(config.port.as_deref())?;
-    let identity = radio::identify(&mut radio).await?;
-    radio::check_write_target(&identity.identity)?;
-    let (settings, access_points) = radio.read_settings_and_access_points().await?;
-    progress.detail(&format!(
-        "Radio: {} (DV Gateway Mode: {}, port {})",
-        identity.identity, identity.gateway, identity.port
-    ));
-    let plan = plan_radio(&settings, &access_points, config);
-    print_plan(&plan, &progress);
-    Ok(CheckReport {
-        ready: plan.blockers.is_empty(),
-        changes: plan.descriptions,
-        blockers: plan.blockers,
-    })
+    let (mut radio, _identity) = find_radio(config, &mut progress).await?;
+    progress.begin_session("Reading the radio's settings and WLAN networks");
+    let plan = radio::check(&mut radio, config).await?;
+    for line in plan.lines() {
+        progress.detail(&line);
+    }
+    Ok(plan)
 }
 
-/// Find the radio, identify it, check that it is a writable target, and
-/// configure the D-STAR and WLAN settings that the host-file fetch needs.
-async fn prepare_radio(
+/// Load the state at `path`, or `None` when nothing was installed.
+fn load_state(path: &Path) -> Result<Option<State>> {
+    path.exists().then(|| State::load(path)).transpose()
+}
+
+/// Find the radio, wait until it answers, and print which one it is.
+async fn find_radio(
     config: &ResolvedConfig,
     progress: &mut Progress,
-) -> Result<(UsbRadio, RadioIdentity)> {
+) -> Result<(TmD750, Identity)> {
     progress.begin("Finding the radio on USB");
-    let mut radio = radio::find(config.port.as_deref())?;
-    let identity = radio::identify(&mut radio).await?;
-    progress.detail(&format!(
-        "Radio: {} (DV Gateway Mode: {}, port {})",
-        identity.identity, identity.gateway, identity.port
-    ));
-    radio::check_write_target(&identity.identity)?;
-    progress.begin("Reading the radio's D-STAR and WLAN settings");
-    let (settings, access_points) = radio.read_settings_and_access_points().await?;
-    let plan = plan_radio(&settings, &access_points, config);
-    print_plan(&plan, progress);
-    if !plan.blockers.is_empty() {
-        return Err(Error::Message(
-            "the radio is not ready for install; fix the blockers above and run install again"
-                .to_owned(),
-        ));
-    }
-    if plan.changes.is_empty() && plan.access_points.is_none() {
-        return Ok((radio, identity));
-    }
-    let backups_dir = config.state_dir.join("backups");
-    state::ensure_dir(&backups_dir)?;
-    let backup = backups_dir.join(format!("settings-{}.d750", state::backup_stamp()));
-    progress.begin("Writing the radio's D-STAR and WLAN settings");
-    let report = radio
-        .change_memory_with_access_points(&backup, move |memory| {
-            if let Some(list) = plan.access_points {
-                list.store(memory)?;
-            }
-            memory.change_settings(plan.changes)?;
-            Ok(())
-        })
-        .await?;
-    if let Some(backup) = report.backup_file() {
-        progress.detail(&format!("Backup: {}", backup.display()));
-    }
-    progress.begin("Verifying the radio's D-STAR and WLAN settings");
-    let (settings_after, access_points_after) = radio.read_settings_and_access_points().await?;
-    let after_plan = plan_radio(&settings_after, &access_points_after, config);
-    let mut remaining = after_plan.blockers;
-    remaining.extend(
-        after_plan
-            .descriptions
-            .into_iter()
-            .map(|change| format!("still needs change: {change}")),
-    );
-    if !remaining.is_empty() {
-        return Err(Error::Message(format!(
-            "the radio's settings did not verify:\n{}",
-            remaining.join("\n")
-        )));
-    }
-    progress.detail("The radio's D-STAR and WLAN settings verified");
+    let (radio, identity) = radio::find(config.port.as_deref()).await?;
+    progress.detail(&format!("Radio: {identity} (port {})", radio.endpoint()));
     Ok((radio, identity))
 }
 
-/// The lines that describe a radio plan once.
-fn plan_lines(plan: &RadioPlan) -> Vec<String> {
-    let mut lines = Vec::new();
-    if plan.descriptions.is_empty() {
-        lines.push("No changes planned".to_owned());
-    } else {
-        lines.push("Planned changes:".to_owned());
-        lines.extend(plan.descriptions.iter().map(|change| format!("- {change}")));
-    }
-    if !plan.blockers.is_empty() {
-        lines.push("Blockers:".to_owned());
-        lines.extend(plan.blockers.iter().map(|blocker| format!("- {blocker}")));
-    }
-    lines
-}
-
-/// Print the planned changes and blockers of a radio plan.
-fn print_plan(plan: &RadioPlan, progress: &Progress) {
-    for line in plan_lines(plan) {
-        progress.detail(&line);
-    }
-}
-
-/// Plan the D-STAR and WLAN settings changes and collect every blocker.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the planner checks each D-STAR and WLAN setting in order and collects every blocker"
-)]
-fn plan_radio(
-    settings: &Settings,
-    access_points: &AccessPointList,
-    config: &ResolvedConfig,
-) -> RadioPlan {
-    let mut plan = RadioPlan {
-        changes: Vec::new(),
-        access_points: None,
-        descriptions: Vec::new(),
-        blockers: Vec::new(),
-    };
-    let gateway_mode = settings.get(Setting::DvGatewayMode);
-    if gateway_mode != "Off" {
-        plan.blockers.push(format!(
-            "Menu 650 (DV Gateway Mode) is {gateway_mode}; set it to Off and run install again"
-        ));
-    }
-    let selection = settings.get(Setting::DvGatewayMyCallsign);
-    let selected_slot = callsign_slot(selection.as_str());
-    let slot_valid = |setting: Setting| {
-        let value = settings.get(setting);
-        value.is_recognized() && valid_my_callsign(value.as_str())
-    };
-    let callsign_setting = match selected_slot {
-        Some(setting) if slot_valid(setting) => setting,
-        _ => {
-            let setting = CALLSIGN_SLOTS
-                .iter()
-                .map(|(setting, _)| *setting)
-                .find(|&setting| slot_valid(setting))
-                .unwrap_or(Setting::DvGatewayMyCallsign1);
-            if let Some(selection) = callsign_selection(setting) {
-                plan_setting(&mut plan, settings, Setting::DvGatewayMyCallsign, selection);
-            }
-            setting
-        }
-    };
-    let current_my = settings.get(callsign_setting);
-    let existing_my_valid = current_my.is_recognized() && valid_my_callsign(current_my.as_str());
-    let my_desired = config.callsign.as_ref().map_or_else(
-        || {
-            if existing_my_valid {
-                current_my.as_str().to_owned()
-            } else {
-                DEFAULT_MY_CALLSIGN.to_owned()
-            }
-        },
-        |supplied| normalize_my_callsign(supplied).unwrap_or_else(|| supplied.clone()),
-    );
-    if config.callsign.is_some() || !existing_my_valid {
-        plan_setting(&mut plan, settings, callsign_setting, &my_desired);
-    }
-    let current_gateway = settings.get(Setting::DvGatewayCallsign);
-    let existing_gateway_valid = current_gateway.is_recognized()
-        && valid_gateway_callsign(current_gateway.as_str())
-        && gateway_suffix_differs(&my_desired, current_gateway.as_str());
-    let gateway_desired = config.gateway_callsign.as_ref().map_or_else(
-        || {
-            if existing_gateway_valid {
-                current_gateway.as_str().to_owned()
-            } else {
-                derive_gateway_callsign(&my_desired)
-            }
-        },
-        |supplied| supplied.trim().to_ascii_uppercase(),
-    );
-    if config.gateway_callsign.is_some() || !existing_gateway_valid {
-        plan_setting(
-            &mut plan,
-            settings,
-            Setting::DvGatewayCallsign,
-            &gateway_desired,
-        );
-    }
-    if config.gateway_callsign.is_some()
-        && valid_gateway_callsign(&gateway_desired)
-        && !gateway_suffix_differs(&my_desired, &gateway_desired)
+/// Say how to go on when the call that stores the payload failed after a write.
+fn advise_restore(error: &Error) {
+    if let Error::Radio(error) = error
+        && error.written() != Written::Nothing
     {
-        plan.blockers.push(
-            "Menu 660 (Gateway Callsign) suffix must differ from Menu 651 (DV Gateway My Callsign)"
-                .to_owned(),
+        aeprintln!(
+            "The radio can hold the temporary URL. Run `tmd750-linux restore-url` when it answers again."
         );
     }
-    let current_server = settings.get(Setting::DvGatewayRepeaterServer);
-    let existing_server_valid =
-        current_server.is_recognized() && !current_server.as_str().trim().is_empty();
-    let server_desired = config.repeater_server.as_ref().map_or_else(
-        || {
-            if existing_server_valid {
-                current_server.as_str().to_owned()
-            } else {
-                DEFAULT_REPEATER_SERVER.to_owned()
-            }
-        },
-        Clone::clone,
-    );
-    if config.repeater_server.is_some() || !existing_server_valid {
-        plan_setting(
-            &mut plan,
-            settings,
-            Setting::DvGatewayRepeaterServer,
-            &server_desired,
-        );
-    }
-    if !settings.get(Setting::DvGatewayType).is_recognized() {
-        plan_setting(
-            &mut plan,
-            settings,
-            Setting::DvGatewayType,
-            DEFAULT_GATEWAY_TYPE,
-        );
-    }
-    if !settings.get(Setting::DvGatewayInterface).is_recognized() {
-        plan_setting(
-            &mut plan,
-            settings,
-            Setting::DvGatewayInterface,
-            DEFAULT_GATEWAY_INTERFACE,
-        );
-    }
-    plan_setting(
-        &mut plan,
-        settings,
-        Setting::DvGatewayReflectorHosts,
-        REFLECTOR_HOSTS_AUTO_UPDATE,
-    );
-    plan_setting(&mut plan, settings, Setting::Wlan, WLAN_ON);
-    plan_setting(
-        &mut plan,
-        settings,
-        Setting::UsbFunction,
-        USB_FUNCTION_COM_AF,
-    );
-    let (access_points_update, access_points_description) =
-        plan_access_points(access_points, config, &mut plan.blockers);
-    if let Some(description) = &access_points_description {
-        plan.descriptions.push(description.clone());
-    }
-    plan.access_points = access_points_update;
-    plan
-}
-
-/// Add a setting change to the plan when the radio holds another value.
-fn plan_setting(plan: &mut RadioPlan, settings: &Settings, setting: Setting, desired: &str) {
-    let current = settings.get(setting);
-    match setting.to(desired) {
-        Ok(change) => {
-            if current.as_str() != change.value().as_str() {
-                plan.descriptions.push(change.to_string());
-                plan.changes.push(change);
-            }
-        }
-        Err(error) => {
-            plan.blockers.push(format!("{setting}: {error}"));
-        }
-    }
-}
-
-/// Plan the Menu 711 access-point change and collect its blockers.
-fn plan_access_points(
-    list: &AccessPointList,
-    config: &ResolvedConfig,
-    blockers: &mut Vec<String>,
-) -> (Option<AccessPointList>, Option<String>) {
-    let supplied = config.wlan_ssid.is_some()
-        || config.wlan_password.is_some()
-        || config.wlan_security.is_some();
-    if !supplied {
-        if list.iter().any(|(_, network)| is_usable_network(network)) {
-            return (None, None);
-        }
-        blockers.push(
-            "Menu 711 (WLAN) has no usable access point; supply --wlan-ssid and --wlan-password or configure one in Menu 711"
-                .to_owned(),
-        );
-        return (None, None);
-    }
-    let (slot, ssid) = if let Some(ssid) = &config.wlan_ssid {
-        let Some(slot) = list.find_ssid(ssid).or_else(|| list.first_empty()) else {
-            blockers.push("the access point list is full; clear a slot in Menu 711".to_owned());
-            return (None, None);
-        };
-        (slot, ssid.clone())
-    } else {
-        let Some((slot, network)) = list.iter().find(|(_, network)| is_usable_network(network))
-        else {
-            blockers.push(
-                "Menu 711 (WLAN) has no usable access point; supply --wlan-ssid and --wlan-password or configure one in Menu 711"
-                    .to_owned(),
-            );
-            return (None, None);
-        };
-        (slot, network.ssid())
-    };
-    let raw_existing = list.get(slot);
-    let existing = raw_existing.filter(|network| !network.is_empty());
-    let security = config.wlan_security.map_or_else(
-        || existing.map_or(AccessPointSecurity::WpaPskSae, AccessPoint::security),
-        access_point_security,
-    );
-    let password = config
-        .wlan_password
-        .clone()
-        .or_else(|| existing.map(|network| network.password().to_owned()))
-        .unwrap_or_default();
-    if security != AccessPointSecurity::Open && password.is_empty() {
-        blockers.push(format!(
-            "Menu 711 (WLAN) network {ssid:?} needs a password for {} security",
-            access_point_security_name(security)
-        ));
-        return (None, None);
-    }
-    let network = if let Some(raw_existing) = raw_existing {
-        let mut network = raw_existing.clone();
-        if let Err(error) = network
-            .set_ssid(&ssid)
-            .and_then(|()| network.set_password(&password))
-        {
-            blockers.push(format!("Menu 711 (WLAN) network {ssid:?}: {error}"));
-            return (None, None);
-        }
-        network.set_security(security);
-        network.set_enabled(true);
-        network
-    } else {
-        match AccessPoint::new(&ssid, security, &password, true) {
-            Ok(network) => network,
-            Err(error) => {
-                blockers.push(format!("Menu 711 (WLAN) network {ssid:?}: {error}"));
-                return (None, None);
-            }
-        }
-    };
-    if existing == Some(&network) {
-        return (None, None);
-    }
-    let mut updated = list.clone();
-    if let Err(error) = updated.set(slot, network) {
-        blockers.push(format!("Menu 711 (WLAN): {error}"));
-        return (None, None);
-    }
-    let description = format!(
-        "Menu 711 (WLAN) access point {}: {ssid} ({}, enabled)",
-        slot + 1,
-        access_point_security_name(security)
-    );
-    (Some(updated), Some(description))
-}
-
-/// Whether a network is enabled, has a name, and has the credentials it needs.
-fn is_usable_network(network: &AccessPoint) -> bool {
-    network.is_enabled()
-        && !network.ssid().trim().is_empty()
-        && (network.security() == AccessPointSecurity::Open || !network.password().is_empty())
-}
-
-/// Map the configured WLAN security to the radio's access-point security.
-const fn access_point_security(security: WlanSecurity) -> AccessPointSecurity {
-    match security {
-        WlanSecurity::Wpa2 => AccessPointSecurity::Wpa2Psk,
-        WlanSecurity::Wpa2Wpa3 => AccessPointSecurity::WpaPskSae,
-        WlanSecurity::Wpa3 => AccessPointSecurity::Sae,
-        WlanSecurity::Open => AccessPointSecurity::Open,
-    }
-}
-
-/// The name of an access-point security mode for messages.
-const fn access_point_security_name(security: AccessPointSecurity) -> &'static str {
-    match security {
-        AccessPointSecurity::Wpa2Psk => "WPA2",
-        AccessPointSecurity::WpaPskSae => "WPA2/WPA3",
-        AccessPointSecurity::Sae => "WPA3",
-        AccessPointSecurity::Open => "Open",
-    }
-}
-
-/// Derive a Menu 660 gateway callsign from a Menu 651 MY callsign.
-fn derive_gateway_callsign(my_callsign: &str) -> String {
-    let Some(normalized) = normalize_my_callsign(my_callsign) else {
-        return DEFAULT_GATEWAY_CALLSIGN.to_owned();
-    };
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_GATEWAY_CALLSIGN.to_owned();
-    }
-    let mut result: String = trimmed.chars().take(7).collect();
-    let mut length = result.chars().count();
-    while length < 7 {
-        result.push(' ');
-        length += 1;
-    }
-    let suffix = trimmed.as_bytes().get(7).copied();
-    result.push(next_gateway_suffix(suffix));
-    result
-}
-
-/// The next gateway callsign suffix after `current`, skipping G, I and S.
-fn next_gateway_suffix(current: Option<u8>) -> char {
-    let Some(current) = current else {
-        return 'A';
-    };
-    let next = GATEWAY_SUFFIXES
-        .iter()
-        .position(|&suffix| suffix == current)
-        .map_or(0, |index| (index + 1) % GATEWAY_SUFFIXES.len());
-    GATEWAY_SUFFIXES.get(next).copied().map_or('A', char::from)
-}
-
-/// Whether two callsigns have no conflicting eighth-character suffix.
-fn gateway_suffix_differs(my_callsign: &str, gateway_callsign: &str) -> bool {
-    let my = my_callsign.trim().to_ascii_uppercase();
-    let gateway = gateway_callsign.trim().to_ascii_uppercase();
-    match (my.as_bytes().get(7), gateway.as_bytes().get(7)) {
-        (Some(my), Some(gateway)) => my != gateway,
-        _ => true,
-    }
-}
-
-/// Whether a Menu 660 Gateway Callsign is non-empty and valid.
-///
-/// The radio accepts one to eight uppercase letters, digits and spaces. When
-/// the eighth character is present, it must be a letter other than G, I or S.
-fn valid_gateway_callsign(value: &str) -> bool {
-    let text = value.trim();
-    if text.is_empty() || text.len() > 8 {
-        return false;
-    }
-    if !text
-        .bytes()
-        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b' ')
-    {
-        return false;
-    }
-    text.as_bytes()
-        .get(7)
-        .is_none_or(|suffix| suffix.is_ascii_uppercase() && !matches!(suffix, b'G' | b'I' | b'S'))
-}
-
-/// The Menu 651 callsign slots and their selection labels.
-const CALLSIGN_SLOTS: [(Setting, &str); 6] = [
-    (Setting::DvGatewayMyCallsign1, "Callsign 1"),
-    (Setting::DvGatewayMyCallsign2, "Callsign 2"),
-    (Setting::DvGatewayMyCallsign3, "Callsign 3"),
-    (Setting::DvGatewayMyCallsign4, "Callsign 4"),
-    (Setting::DvGatewayMyCallsign5, "Callsign 5"),
-    (Setting::DvGatewayMyCallsign6, "Callsign 6"),
-];
-
-/// Map the Menu 651 selection text to the callsign slot setting.
-fn callsign_slot(selection: &str) -> Option<Setting> {
-    CALLSIGN_SLOTS
-        .iter()
-        .find_map(|(setting, label)| (*label == selection).then_some(*setting))
-}
-
-/// The Menu 651 selection text for a callsign slot setting.
-fn callsign_selection(setting: Setting) -> Option<&'static str> {
-    CALLSIGN_SLOTS
-        .iter()
-        .find_map(|(slot, label)| (*slot == setting).then_some(*label))
-}
-
-/// Normalize a Menu 651 MY callsign with the radio's rule.
-fn normalize_my_callsign(value: &str) -> Option<String> {
-    Setting::DvGatewayMyCallsign1
-        .to(value)
-        .ok()
-        .map(|change| change.value().as_str().to_owned())
-}
-
-/// Whether a Menu 651 MY callsign is non-empty and valid.
-fn valid_my_callsign(value: &str) -> bool {
-    normalize_my_callsign(value).is_some_and(|text| !text.trim().is_empty())
 }
 
 /// Start the HTTP server and build the URL payload.
@@ -816,245 +316,39 @@ fn prepare_server(
     Ok((server, payload))
 }
 
-/// The state and original URL values after the URL write.
-struct WrittenState {
-    /// The installer state.
-    state: State,
-    /// The state file path.
-    state_path: PathBuf,
-    /// The laptop backup directory.
-    backups_dir: PathBuf,
-    /// The original primary URL field.
-    original_primary: String,
-    /// The original three URL copies.
-    original_copies: [String; 3],
+/// Put the original URL back and print what changed. Returns the backup file, when
+/// the radio changed.
+async fn restore_original_url(
+    radio: &mut TmD750,
+    state: &mut State,
+    state_dir: &Path,
+    progress: &mut Progress,
+) -> Result<Option<PathBuf>> {
+    progress.begin_session("Restoring the original reflector hosts URL");
+    let changes = radio::restore(radio, state, state_dir).await?;
+    progress.changes(&changes);
+    Ok(changes.backup)
 }
 
-/// Write the URL, keep the original values and save the state.
-///
-/// The current URL is read and the state is saved before the radio is
-/// written, so a failed radio write still leaves the original URL fields on
-/// disk for `restore-url`. The state is saved again after the write, so a
-/// failed final save also leaves the original fields on disk.
-async fn write_url_and_state(
-    config: &ResolvedConfig,
-    radio: &mut UsbRadio,
-    ssh_key: &SshKey,
-    identity: &RadioIdentity,
-    payload: &str,
-    progress: &mut Progress,
-) -> Result<WrittenState> {
-    let state_path = State::path(&config.state_dir);
-    let existing = if state_path.exists() {
-        Some(State::load(&state_path)?)
-    } else {
-        None
-    };
-    let backups_dir = config.state_dir.join("backups");
-    state::ensure_dir(&backups_dir)?;
-    progress.begin("Reading the reflector hosts URL");
-    let current = radio::read_url(radio).await?;
-    progress.detail(&format!("Current URL field: {}", current.primary));
-    let (mut original_primary, mut original_copies) = match &existing {
-        Some(previous)
-            if previous.injected_payload.as_deref() == Some(current.primary.as_str()) =>
-        {
-            (
-                previous.original_primary_field.clone(),
-                previous.original_copies.clone(),
-            )
-        }
-        _ => (current.primary, current.copies),
-    };
-    let write_backup = backups_dir.join(format!("url-write-{}.d750", state::backup_stamp()));
-    let write_backup_text = write_backup.display().to_string();
-    let inputs = StateInputs {
-        config,
-        ssh_key,
-        identity,
-        payload,
-        original_primary: &original_primary,
-        original_copies: &original_copies,
-        write_backup: &write_backup_text,
-    };
-    let mut state = prepare_state(existing, &inputs)?;
-    state.save(&state_path)?;
-    progress.detail(&format!("State saved: {}", state_path.display()));
-    progress.begin("Writing the reflector hosts URL");
-    let write_report = match radio::write_url(radio, payload, &write_backup).await {
-        Ok(report) => report,
-        Err(error) => {
-            let restored =
-                restore_best_effort(radio, &original_primary, &original_copies, &backups_dir).await;
-            if restored {
-                state.injected_payload = None;
-                if let Err(save_error) = state.save(&state_path) {
-                    aeprintln!("Warning: could not save state: {save_error}");
+/// Put the original URL back after a failed install, unless it is back already.
+async fn restore_best_effort(radio: &mut TmD750, state: &mut State, state_dir: &Path) {
+    if state.url.payload.is_some() {
+        aeprintln!("Restoring the original reflector hosts URL (best effort)");
+        match radio::restore(radio, state, state_dir).await {
+            Ok(changes) => {
+                aeprintln!("Original URL restored.");
+                for line in changes.lines() {
+                    aeprintln!("{line}");
                 }
             }
-            return Err(error);
-        }
-    };
-    let backup = write_report.backup_file.display().to_string();
-    if !state.backup_files.contains(&backup) {
-        state.backup_files.push(backup);
-    }
-    original_primary = write_report.value.original_primary_field.clone();
-    original_copies = write_report.value.original_copies.clone();
-    state.original_primary_field.clone_from(&original_primary);
-    state.original_copies.clone_from(&original_copies);
-    if let Err(error) = state.save(&state_path) {
-        let restored =
-            restore_best_effort(radio, &original_primary, &original_copies, &backups_dir).await;
-        if restored {
-            state.injected_payload = None;
-            if let Err(save_error) = state.save(&state_path) {
-                aeprintln!("Warning: could not save state: {save_error}");
-            }
-        }
-        return Err(error);
-    }
-    Ok(WrittenState {
-        state,
-        state_path,
-        backups_dir,
-        original_primary,
-        original_copies,
-    })
-}
-
-/// The values needed to build the state for an install.
-struct StateInputs<'a> {
-    /// The resolved configuration.
-    config: &'a ResolvedConfig,
-    /// The SSH key.
-    ssh_key: &'a SshKey,
-    /// The radio identity.
-    identity: &'a RadioIdentity,
-    /// The payload written to the URL field.
-    payload: &'a str,
-    /// The original primary URL field.
-    original_primary: &'a str,
-    /// The original three URL copies.
-    original_copies: &'a [String; 3],
-    /// The planned `.d750` write backup path.
-    write_backup: &'a str,
-}
-
-/// Build the state for an install, preserving the previous radio IP and MAC.
-fn prepare_state(existing: Option<State>, inputs: &StateInputs<'_>) -> Result<State> {
-    let (previous_ip, previous_mac) = existing.as_ref().map_or((None, None), |previous| {
-        (previous.radio.ip, previous.radio.mac.clone())
-    });
-    let record = RadioRecord {
-        model: inputs.identity.identity.model.to_string(),
-        firmware: inputs.identity.identity.firmware.to_string(),
-        radio_type: inputs.identity.identity.radio_type.to_string(),
-        ip: previous_ip,
-        mac: previous_mac,
-    };
-    let mut state = match existing {
-        Some(mut previous) => {
-            previous.radio = record;
-            previous.key_path.clone_from(&inputs.ssh_key.private_path);
-            previous.public_key.clone_from(&inputs.ssh_key.public_key);
-            previous.original_primary_field.clear();
-            previous
-                .original_primary_field
-                .push_str(inputs.original_primary);
-            previous.original_copies.clone_from(inputs.original_copies);
-            previous.injected_payload = Some(inputs.payload.to_owned());
-            previous.reset_for_install();
-            previous
-        }
-        None => State::new(
-            record,
-            inputs.ssh_key.private_path.clone(),
-            inputs.ssh_key.public_key.clone(),
-            inputs.original_primary.to_owned(),
-            inputs.original_copies.clone(),
-            inputs.payload.to_owned(),
-        )?,
-    };
-    state.ssh_port = Some(inputs.config.ssh_port);
-    if !state
-        .backup_files
-        .iter()
-        .any(|path| path == inputs.write_backup)
-    {
-        state.backup_files.push(inputs.write_backup.to_owned());
-    }
-    Ok(state)
-}
-
-/// Restore the URL on a best-effort basis without touching the state.
-///
-/// Returns whether the restore succeeded.
-async fn restore_best_effort(
-    radio: &mut UsbRadio,
-    original_primary: &str,
-    original_copies: &[String; 3],
-    backups_dir: &Path,
-) -> bool {
-    aeprintln!("Restoring the original reflector hosts URL (best effort)");
-    let backup = backups_dir.join(format!("url-restore-{}.d750", state::backup_stamp()));
-    match radio::restore_url(radio, original_primary, original_copies, &backup).await {
-        Ok(_report) => {
-            aeprintln!("Original URL restored. Backup: {}", backup.display());
-            true
-        }
-        Err(error) => {
-            aeprintln!("Warning: could not restore the URL: {error}");
-            aeprintln!("Run `tmd750-linux restore-url` after checking the radio.");
-            false
-        }
-    }
-}
-
-/// Restore the URL on a best-effort basis and return the original error.
-async fn restore_after_failure(
-    radio: &mut UsbRadio,
-    state: &mut State,
-    state_path: &Path,
-    backups_dir: &Path,
-    original_primary: &str,
-    original_copies: &[String; 3],
-    error: Error,
-) -> Error {
-    aeprintln!();
-    aeprintln!("Install failed: {error}");
-    aeprintln!("Restoring the original reflector hosts URL (best effort)");
-    let restore_backup = backups_dir.join(format!("url-restore-{}.d750", state::backup_stamp()));
-    match radio::restore_url(radio, original_primary, original_copies, &restore_backup).await {
-        Ok(report) => {
-            state.injected_payload = None;
-            push_unique(
-                &mut state.backup_files,
-                restore_backup.display().to_string(),
-            );
-            push_unique(
-                &mut state.backup_files,
-                report.backup_file.display().to_string(),
-            );
-            if let Err(save_error) = state.save(state_path) {
-                aeprintln!("Warning: could not save state: {save_error}");
-            }
-            aeprintln!(
-                "Original URL restored. Backup: {}",
-                restore_backup.display()
-            );
-        }
-        Err(restore_error) => {
-            aeprintln!("Warning: could not restore the URL: {restore_error}");
-            aeprintln!("Run `tmd750-linux restore-url` after checking the radio.");
-            if let Err(save_error) = state.save(state_path) {
-                aeprintln!("Warning: could not save state: {save_error}");
+            Err(error) => {
+                aeprintln!("Warning: could not restore the URL: {error}");
+                aeprintln!("Run `tmd750-linux restore-url` after checking the radio.");
             }
         }
     }
-    aeprintln!("State: {}", state_path.display());
-    aeprintln!("Backups: {}", backups_dir.display());
-    error
+    aeprintln!("State: {}", State::path(state_dir).display());
+    aeprintln!("Backups: {}", state::backups_dir(state_dir).display());
 }
 
 /// Print the final install summary.
@@ -1068,7 +362,7 @@ fn print_summary(
     ssh_command: &str,
 ) {
     let state_path = State::path(&config.state_dir);
-    let backups_dir = config.state_dir.join("backups");
+    let backups_dir = state::backups_dir(&config.state_dir);
     aprintln!();
     aprintln!("SSH access is ready.");
     aprintln!("  Private key: {}", ssh_key.private_path.display());
@@ -1101,12 +395,12 @@ fn print_summary(
     }
 }
 
-/// The install steps after the URL write and the state save.
+/// The install steps after the URL write.
 struct InstallSteps<'a> {
     /// The resolved configuration.
     config: &'a ResolvedConfig,
-    /// The USB radio.
-    radio: &'a mut UsbRadio,
+    /// The radio on USB.
+    radio: &'a mut TmD750,
     /// The local HTTP server.
     server: &'a RadioServer,
     /// The SSH key.
@@ -1115,14 +409,8 @@ struct InstallSteps<'a> {
     state: &'a mut State,
     /// The state file path.
     state_path: &'a Path,
-    /// The laptop backup directory.
-    backups_dir: &'a Path,
     /// The dedicated `known_hosts` path.
     known_hosts: &'a Path,
-    /// The original primary URL field.
-    original_primary: &'a str,
-    /// The original three URL copies.
-    original_copies: &'a [String; 3],
     /// The progress counter.
     progress: Progress,
 }
@@ -1210,7 +498,7 @@ impl InstallSteps<'_> {
             ));
         }
         let mounts = self.run_command("grep ' /etc ' /proc/mounts")?;
-        if !mounts.contains("overlay") || !mounts.contains("upperdir=/mnt/upper") {
+        if !Overlay::Etc.is_mounted(&mounts) {
             return Err(Error::Message(format!(
                 "p19 is not mounted on /etc as expected: {}",
                 mounts.trim()
@@ -1396,7 +684,7 @@ impl InstallSteps<'_> {
     fn install_optional_files(&mut self) -> Result<()> {
         self.progress
             .begin("Copying shadow and ld.so.cache to p19 if absent");
-        let upper = overlay::UPPER_DIR;
+        let upper = Overlay::Etc.upper();
         let shadow_script = format!(
             "set -e\nif [ -e {upper}/shadow ]; then echo present; elif [ -e {} ]; then cp {} {upper}/shadow && chmod {:o} {upper}/shadow && echo added; else echo absent; fi",
             overlay::SHADOW,
@@ -1578,29 +866,9 @@ impl InstallSteps<'_> {
                 .begin("Keeping the injected reflector hosts URL");
             return Ok(());
         }
-        self.progress
-            .begin("Restoring the original reflector hosts URL");
-        let backup = self
-            .backups_dir
-            .join(format!("url-restore-{}.d750", state::backup_stamp()));
-        let report = radio::restore_url(
-            self.radio,
-            self.original_primary,
-            self.original_copies,
-            &backup,
-        )
-        .await?;
-        self.state.injected_payload = None;
-        push_unique(&mut self.state.backup_files, backup.display().to_string());
-        push_unique(
-            &mut self.state.backup_files,
-            report.backup_file.display().to_string(),
-        );
-        self.state.save(self.state_path)?;
-        self.progress.detail(&format!(
-            "Original URL restored; backup: {}",
-            backup.display()
-        ));
+        let state_dir = &self.config.state_dir;
+        let _backup =
+            restore_original_url(self.radio, self.state, state_dir, &mut self.progress).await?;
         Ok(())
     }
 
@@ -1776,39 +1044,22 @@ pub async fn status(config: &ResolvedConfig) -> Result<StatusReport> {
     let mut progress = Progress::new();
     progress.begin("Loading the installer state");
     let state_path = State::path(&config.state_dir);
-    let state = if state_path.exists() {
-        Some(State::load(&state_path)?)
-    } else {
-        None
-    };
+    let state = load_state(&state_path)?;
     if let Some(state) = &state {
         progress.detail(&format!("State: {}", state_path.display()));
         progress.detail(&format!("Installed at: {}", state.installed_at));
     } else {
         progress.detail(&format!("No state file at {}", state_path.display()));
     }
-    let (radio_identity, url_state) = status_radio(config, &mut progress).await;
-    let url_matches_original = match (&url_state, &state) {
-        (Some(url), Some(state)) => {
-            Some(url.primary == state.original_primary_field && url.copies == state.original_copies)
-        }
-        _ => None,
-    };
-    if let Some(matches) = url_matches_original {
-        progress.detail(&format!(
-            "URL matches the original: {}",
-            if matches { "yes" } else { "no" }
-        ));
-    }
+    let (radio, url_matches_original) = status_radio(config, state.as_ref(), &mut progress).await;
     let ssh_status = status_ssh(config, state.as_ref(), &mut progress);
     aprintln!();
     aprintln!("Status summary:");
     aprintln!(
         "  Radio: {}",
-        radio_identity.as_ref().map_or_else(
-            || "not found".to_owned(),
-            |identity| identity.identity.to_string()
-        )
+        radio
+            .as_ref()
+            .map_or_else(|| "not found".to_owned(), ToString::to_string)
     );
     aprintln!(
         "  URL matches original: {}",
@@ -1824,8 +1075,7 @@ pub async fn status(config: &ResolvedConfig) -> Result<StatusReport> {
         ssh_status.dropbear_state.as_deref().unwrap_or("unknown")
     );
     Ok(StatusReport {
-        radio: radio_identity,
-        url: url_state,
+        radio,
         url_matches_original,
         key_path: effective_identity(config, state.as_ref()),
         ssh_ok: ssh_status.ok,
@@ -1836,44 +1086,40 @@ pub async fn status(config: &ResolvedConfig) -> Result<StatusReport> {
     })
 }
 
-/// Read the radio identity and URL field for `status`.
+/// Find out for `status` which radio answers, and whether it holds the original
+/// URL.
+///
+/// A state without a payload answers the second question. Only otherwise is the
+/// memory of the radio read, because the radio starts again for that.
 async fn status_radio(
     config: &ResolvedConfig,
+    state: Option<&State>,
     progress: &mut Progress,
-) -> (Option<RadioIdentity>, Option<UrlState>) {
-    progress.begin("Reading the radio over USB");
-    let mut radio = match radio::find(config.port.as_deref()) {
-        Ok(radio) => radio,
+) -> (Option<Identity>, Option<bool>) {
+    let (mut radio, identity) = match find_radio(config, progress).await {
+        Ok(found) => found,
         Err(error) => {
-            aeprintln!("Warning: radio not found on USB: {error}");
+            aeprintln!("Warning: the radio does not answer on USB: {error}");
             return (None, None);
         }
     };
-    let identity = match radio::identify(&mut radio).await {
-        Ok(identity) => identity,
-        Err(error) => {
-            aeprintln!("Warning: could not identify the radio: {error}");
-            return (None, None);
-        }
+    let Some(url) = state.map(|state| &state.url) else {
+        return (Some(identity), None);
     };
-    progress.detail(&format!(
-        "Radio: {} (DV Gateway Mode: {}, port {})",
-        identity.identity, identity.gateway, identity.port
-    ));
-    let url = match radio::read_url(&mut radio).await {
-        Ok(url) => {
-            progress.detail(&format!("URL field: {}", url.primary));
-            for (index, copy) in url.copies.iter().enumerate() {
-                progress.detail(&format!("URL copy {}: {copy}", index + 1));
-            }
-            Some(url)
+    if url.payload.is_none() {
+        return (Some(identity), Some(true));
+    }
+    progress.begin_session("Reading the reflector hosts URL");
+    match radio::read_url(&mut radio, url.slot).await {
+        Ok(held) => {
+            progress.detail(&format!("The {} is {held}", url.slot));
+            (Some(identity), Some(held == url.original))
         }
         Err(error) => {
-            aeprintln!("Warning: could not read the URL field: {error}");
-            None
+            aeprintln!("Warning: could not read the URL: {error}");
+            (Some(identity), None)
         }
-    };
-    (Some(identity), url)
+    }
 }
 
 /// The SSH and Dropbear status reported by `status`.
@@ -2036,12 +1282,13 @@ fn preferred_radio_ip(explicit: Option<Ipv4Addr>, state: Option<Ipv4Addr>) -> Op
     explicit.or(state)
 }
 
-/// Remove Dropbear and its files from the radio and restore the URL.
+/// Remove Dropbear and its files from the radio over SSH. Restore the URL over
+/// USB, unless that is done already.
 ///
 /// # Errors
 ///
-/// Returns an error when the state file is missing or invalid, the radio is
-/// not found, the URL cannot be restored, or the SSH cleanup fails.
+/// Returns an error when the state file is missing or invalid, the URL cannot be
+/// restored, or the SSH cleanup fails.
 #[expect(
     clippy::too_many_lines,
     reason = "the uninstall flow keeps SSH cleanup, state updates, and URL restore in order"
@@ -2051,8 +1298,12 @@ pub async fn uninstall(config: &ResolvedConfig) -> Result<UninstallReport> {
     progress.begin("Loading the installer state");
     let state_path = State::path(&config.state_dir);
     let mut state = State::load(&state_path)?;
-    progress.begin("Finding the radio on USB");
-    let mut radio = radio::find(config.port.as_deref())?;
+    let mut radio = if state.url.payload.is_some() {
+        Some(find_radio(config, &mut progress).await?.0)
+    } else {
+        progress.detail(URL_IS_BACK);
+        None
+    };
     let known_hosts = known_hosts_path(config);
     let ip = preferred_radio_ip(config.radio_ip, state.radio.ip);
     let identity = effective_identity(config, Some(&state));
@@ -2136,24 +1387,10 @@ pub async fn uninstall(config: &ResolvedConfig) -> Result<UninstallReport> {
         remove_known_hosts(&known_hosts);
     }
 
-    progress.begin("Restoring the original reflector hosts URL");
-    let backups_dir = config.state_dir.join("backups");
-    state::ensure_dir(&backups_dir)?;
-    let backup = backups_dir.join(format!("url-restore-{}.d750", state::backup_stamp()));
-    let report = radio::restore_url(
-        &mut radio,
-        &state.original_primary_field,
-        &state.original_copies,
-        &backup,
-    )
-    .await?;
-    state.injected_payload = None;
-    push_unique(&mut state.backup_files, backup.display().to_string());
-    push_unique(
-        &mut state.backup_files,
-        report.backup_file.display().to_string(),
-    );
-    state.save(&state_path)?;
+    if let Some(radio) = &mut radio {
+        let _backup =
+            restore_original_url(radio, &mut state, &config.state_dir, &mut progress).await?;
+    }
 
     print_uninstall_summary(
         &state,
@@ -2168,7 +1405,6 @@ pub async fn uninstall(config: &ResolvedConfig) -> Result<UninstallReport> {
     aprintln!("Uninstall complete.");
     Ok(UninstallReport {
         removed,
-        url_restored: true,
         passwd_restored,
     })
 }
@@ -2214,7 +1450,7 @@ fn print_uninstall_summary(
             aprintln!("    {path}");
         }
     }
-    aprintln!("  URL restored: {}", state.original_primary_field);
+    aprintln!("  URL restored: {}", state.url.original);
     aprintln!(
         "  Passwd restored: {}",
         if passwd_restored { "yes" } else { "no" }
@@ -2229,7 +1465,8 @@ fn print_uninstall_summary(
     }
 }
 
-/// Restore the original reflector hosts URL in the radio.
+/// Restore the original reflector hosts URL in the radio, unless that is done
+/// already.
 ///
 /// # Errors
 ///
@@ -2238,37 +1475,17 @@ fn print_uninstall_summary(
 pub async fn restore_url(config: &ResolvedConfig) -> Result<RestoreReport> {
     let mut progress = Progress::new();
     progress.begin("Loading the installer state");
-    let state_path = State::path(&config.state_dir);
-    let mut state = State::load(&state_path)?;
-    progress.begin("Finding the radio on USB");
-    let mut radio = radio::find(config.port.as_deref())?;
-    progress.begin("Restoring the original reflector hosts URL");
-    let backups_dir = config.state_dir.join("backups");
-    state::ensure_dir(&backups_dir)?;
-    let backup = backups_dir.join(format!("url-restore-{}.d750", state::backup_stamp()));
-    let report = radio::restore_url(
-        &mut radio,
-        &state.original_primary_field,
-        &state.original_copies,
-        &backup,
-    )
-    .await?;
-    state.injected_payload = None;
-    push_unique(&mut state.backup_files, backup.display().to_string());
-    push_unique(
-        &mut state.backup_files,
-        report.backup_file.display().to_string(),
-    );
-    state.save(&state_path)?;
-    progress.detail(&format!("Primary field: {}", state.original_primary_field));
-    for (index, copy) in state.original_copies.iter().enumerate() {
-        progress.detail(&format!("Copy {}: {copy}", index + 1));
-    }
-    progress.detail(&format!("Backup: {}", backup.display()));
+    let mut state = State::load(&State::path(&config.state_dir))?;
+    let backup_file = if state.url.payload.is_some() {
+        let (mut radio, _identity) = find_radio(config, &mut progress).await?;
+        restore_original_url(&mut radio, &mut state, &config.state_dir, &mut progress).await?
+    } else {
+        progress.detail(URL_IS_BACK);
+        None
+    };
     Ok(RestoreReport {
-        restored_primary: state.original_primary_field.clone(),
-        restored_copies: state.original_copies.clone(),
-        backup_file: Some(report.backup_file),
+        url: state.url.original,
+        backup_file,
     })
 }
 
@@ -2302,7 +1519,7 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 /// Dropbear is stopped asynchronously as the last step so the SSH session
 /// running the script receives the result.
 fn uninstall_script(state: &State) -> String {
-    let upper = overlay::UPPER_DIR;
+    let upper = Overlay::Etc.upper();
     let passwd = ssh::shell_quote(overlay::PASSWD);
     let mut lines = vec![
         "set -e".to_owned(),
@@ -2607,33 +1824,7 @@ fn bundle_host_key_sha256() -> Result<String> {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use kenwood_tmd750::DvGatewayMode;
-    use kenwood_tmd750::Profile;
-    use kenwood_tmd750::memory::{Configuration, menu_field};
-    use kenwood_tmd750::regions::ACCESS_POINT_LIST;
-    use kenwood_tmd750::{Address, Page};
-
-    fn sample_state() -> State {
-        State::new(
-            RadioRecord {
-                model: "TM-D750".to_owned(),
-                firmware: "1.03".to_owned(),
-                radio_type: "K,2,1".to_owned(),
-                ip: Some(Ipv4Addr::new(192, 168, 1, 42)),
-                mac: Some("aa:bb:cc:dd:ee:ff".to_owned()),
-            },
-            PathBuf::from("/tmp/key"),
-            "ssh-ed25519 AAAA".to_owned(),
-            "http://xlx.example/xlx_hostfile.txt".to_owned(),
-            [
-                "http://xlx.example/xlx_hostfile.txt".to_owned(),
-                "http://xlx.example/xlx_hostfile.txt".to_owned(),
-                "http://xlx.example/xlx_hostfile.txt".to_owned(),
-            ],
-            "http://192.168.1.10:8000/x".to_owned(),
-        )
-        .unwrap()
-    }
+    use crate::state::tests::sample_state;
 
     #[test]
     fn removes_known_hosts_and_ignores_missing() {
@@ -3065,737 +2256,6 @@ mod tests {
         );
     }
 
-    fn test_identity() -> kenwood_tmd750::Identity {
-        kenwood_tmd750::Identity {
-            model: kenwood_tmd750::RadioModel::TmD750,
-            firmware: kenwood_tmd750::FirmwareIdentity::new("1.03").unwrap(),
-            radio_type: kenwood_tmd750::RadioType::new("K,2,1").unwrap(),
-        }
-    }
-
-    fn empty_settings() -> Settings {
-        let pages = Settings::pages()
-            .iter()
-            .map(|page| (*page, vec![0_u8; page.len()]));
-        let configuration = Configuration::from_pages(test_identity(), pages).unwrap();
-        Settings::new(configuration).expect("valid settings")
-    }
-
-    fn access_point_configuration() -> Configuration {
-        let pages = [
-            (
-                Page::new(Address::new(0x5_1480).unwrap(), 256).unwrap(),
-                vec![0_u8; 256],
-            ),
-            (
-                Page::new(Address::new(0x5_1580).unwrap(), 256).unwrap(),
-                vec![0_u8; 256],
-            ),
-            (
-                Page::new(Address::new(0x5_1680).unwrap(), 256).unwrap(),
-                vec![0_u8; 256],
-            ),
-            (
-                Page::new(Address::new(0x5_1780).unwrap(), 128).unwrap(),
-                vec![0_u8; 128],
-            ),
-        ];
-        Configuration::from_pages(test_identity(), pages).unwrap()
-    }
-
-    fn settings_with(changes: impl IntoIterator<Item = Change>) -> Settings {
-        empty_settings()
-            .plan(changes)
-            .expect("valid settings plan")
-            .after()
-            .clone()
-    }
-
-    fn valid_settings() -> Settings {
-        settings_with([
-            Setting::DvGatewayMode
-                .to("Off")
-                .expect("valid gateway mode"),
-            Setting::DvGatewayMyCallsign
-                .to("Callsign 1")
-                .expect("valid callsign selection"),
-            Setting::DvGatewayMyCallsign1
-                .to("W1AW   A")
-                .expect("valid MY callsign"),
-            Setting::DvGatewayCallsign
-                .to("W1AW   B")
-                .expect("valid gateway callsign"),
-            Setting::DvGatewayRepeaterServer
-                .to("dstargateway.org")
-                .expect("valid repeater server"),
-            Setting::DvGatewayType
-                .to("Global")
-                .expect("valid gateway type"),
-            Setting::DvGatewayReflectorHosts
-                .to("Auto Update")
-                .expect("valid reflector hosts"),
-            Setting::DvGatewayInterface
-                .to("USB (Panel)")
-                .expect("valid gateway interface"),
-            Setting::Wlan.to("On").expect("valid WLAN switch"),
-            Setting::UsbFunction
-                .to("COM+AF In/Out")
-                .expect("valid USB function"),
-        ])
-    }
-
-    fn patch_field_byte(settings: &Settings, name: &str, value: u8) -> Settings {
-        let mut configuration = settings.configuration().clone();
-        let field = menu_field(name).unwrap();
-        let region = field.descriptor.region(Some(Profile::PmOff)).unwrap();
-        let bytes = configuration.bytes_mut(region).unwrap();
-        if let Some(byte) = bytes.first_mut() {
-            *byte = value;
-        }
-        Settings::new(configuration).expect("valid settings")
-    }
-
-    fn clear_field(settings: &Settings, name: &str) -> Settings {
-        let mut configuration = settings.configuration().clone();
-        let field = menu_field(name).unwrap();
-        let region = field.descriptor.region(Some(Profile::PmOff)).unwrap();
-        let bytes = configuration.bytes_mut(region).unwrap();
-        for byte in bytes {
-            *byte = 0;
-        }
-        Settings::new(configuration).expect("valid settings")
-    }
-
-    fn usable_access_point() -> AccessPoint {
-        AccessPoint::new("home", AccessPointSecurity::WpaPskSae, "secret", true).unwrap()
-    }
-
-    fn access_points_with(network: AccessPoint) -> AccessPointList {
-        let mut list = AccessPointList::default();
-        list.set(0, network).unwrap();
-        list
-    }
-
-    fn default_config() -> ResolvedConfig {
-        Config::default()
-            .resolve(PathBuf::from("config.toml"))
-            .unwrap()
-    }
-
-    fn config_with_wlan(ssid: &str, password: &str) -> ResolvedConfig {
-        Config {
-            wlan_ssid: Some(ssid.to_owned()),
-            wlan_password: Some(password.to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap()
-    }
-
-    #[test]
-    fn reset_radio_with_wlan_credentials_plans_all_changes() {
-        let settings = patch_field_byte(
-            &patch_field_byte(&empty_settings(), "dv.GatewayType", 0xFF),
-            "radio.DvGatewayInterface",
-            0xFF,
-        );
-        let plan = plan_radio(
-            &settings,
-            &AccessPointList::default(),
-            &config_with_wlan("home", "secret"),
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let changed: Vec<Setting> = plan.changes.iter().map(Change::setting).collect();
-        for setting in [
-            Setting::DvGatewayMyCallsign1,
-            Setting::DvGatewayCallsign,
-            Setting::DvGatewayRepeaterServer,
-            Setting::DvGatewayType,
-            Setting::DvGatewayInterface,
-            Setting::Wlan,
-        ] {
-            assert!(changed.contains(&setting), "plans {setting}: {changed:?}");
-        }
-        let updated = plan.access_points.as_ref().expect("plans an access point");
-        let network = updated.get(0).expect("slot 0");
-        assert_eq!(network.ssid(), "home", "new SSID");
-        assert_eq!(network.password(), "secret", "new password");
-        assert_eq!(
-            network.security(),
-            AccessPointSecurity::WpaPskSae,
-            "default security"
-        );
-        assert!(network.is_enabled(), "network is enabled");
-    }
-
-    #[test]
-    fn existing_valid_settings_need_no_changes() {
-        let plan = plan_radio(
-            &valid_settings(),
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        assert!(
-            plan.changes.is_empty(),
-            "no setting changes: {:?}",
-            plan.descriptions
-        );
-        assert!(plan.access_points.is_none(), "no access point change");
-        assert!(plan.descriptions.is_empty(), "no planned changes");
-    }
-
-    #[test]
-    fn gateway_on_and_missing_wlan_credentials_report_both_blockers() {
-        let settings = patch_field_byte(&valid_settings(), "dv.DvGatewayModeDvGateway", 1);
-        let plan = plan_radio(&settings, &AccessPointList::default(), &default_config());
-        assert_eq!(plan.blockers.len(), 2, "both blockers: {:?}", plan.blockers);
-        assert!(
-            plan.blockers
-                .iter()
-                .any(|blocker| blocker.contains("Menu 650")),
-            "reports Menu 650: {:?}",
-            plan.blockers
-        );
-        assert!(
-            plan.blockers
-                .iter()
-                .any(|blocker| blocker.contains("Menu 711")),
-            "reports Menu 711: {:?}",
-            plan.blockers
-        );
-    }
-
-    #[test]
-    fn invalid_callsign_and_server_report_both_changes() {
-        let settings = clear_field(
-            &clear_field(
-                &valid_settings(),
-                "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-            ),
-            "dv.GatewayRepeaterServer",
-        );
-        let plan = plan_radio(
-            &settings,
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let changed: Vec<Setting> = plan.changes.iter().map(Change::setting).collect();
-        assert!(
-            changed.contains(&Setting::DvGatewayMyCallsign1),
-            "plans the default callsign: {changed:?}"
-        );
-        let callsign = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayMyCallsign1)
-            .expect("plans the default callsign");
-        assert_eq!(
-            callsign.value().as_str(),
-            DEFAULT_MY_CALLSIGN,
-            "writes the default MY callsign"
-        );
-        assert!(
-            changed.contains(&Setting::DvGatewayRepeaterServer),
-            "plans the default server: {changed:?}"
-        );
-    }
-
-    #[test]
-    fn gateway_callsign_derivation_uses_a_different_suffix() {
-        assert_eq!(
-            derive_gateway_callsign(DEFAULT_MY_CALLSIGN),
-            DEFAULT_GATEWAY_CALLSIGN,
-            "default MY callsign derives the default gateway callsign"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW   A"),
-            "W1AW   B",
-            "custom MY callsign derives a different suffix"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW   F"),
-            "W1AW   H",
-            "skips reserved suffix G"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW   H"),
-            "W1AW   J",
-            "skips reserved suffix I"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW   R"),
-            "W1AW   T",
-            "skips reserved suffix S"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW   Z"),
-            "W1AW   A",
-            "wraps after Z"
-        );
-        assert_eq!(
-            derive_gateway_callsign("W1AW"),
-            "W1AW   A",
-            "pads a short callsign"
-        );
-        assert_eq!(
-            derive_gateway_callsign(""),
-            DEFAULT_GATEWAY_CALLSIGN,
-            "falls back for an invalid callsign"
-        );
-        let settings = clear_field(&valid_settings(), "dv.GatewayCallsign");
-        let plan = plan_radio(
-            &settings,
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        let change = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayCallsign)
-            .expect("plans the derived gateway callsign");
-        assert_eq!(
-            change.value().as_str(),
-            "W1AW   B",
-            "derives the gateway callsign from Menu 651"
-        );
-    }
-
-    #[test]
-    fn non_open_network_with_empty_password_is_not_usable() {
-        let non_open = AccessPoint::new("home", AccessPointSecurity::Wpa2Psk, "", true).unwrap();
-        assert!(
-            !is_usable_network(&non_open),
-            "non-open network without a password is not usable"
-        );
-        let open = AccessPoint::new("cafe", AccessPointSecurity::Open, "", true).unwrap();
-        assert!(
-            is_usable_network(&open),
-            "open network without a password is usable"
-        );
-        let plan = plan_radio(
-            &valid_settings(),
-            &access_points_with(non_open),
-            &default_config(),
-        );
-        assert!(
-            plan.blockers
-                .iter()
-                .any(|blocker| blocker.contains("Menu 711 (WLAN) has no usable access point")),
-            "reports the missing-credentials blocker: {:?}",
-            plan.blockers
-        );
-    }
-
-    #[test]
-    fn access_point_plan_updates_a_matching_ssid() {
-        let mut list = AccessPointList::default();
-        list.set(
-            2,
-            AccessPoint::new("home", AccessPointSecurity::Wpa2Psk, "old", false).unwrap(),
-        )
-        .unwrap();
-        let config = Config {
-            wlan_ssid: Some("home".to_owned()),
-            wlan_password: Some("new".to_owned()),
-            wlan_security: Some(WlanSecurity::Wpa3),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &list, &config);
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let updated = plan.access_points.as_ref().expect("updates the list");
-        let network = updated.get(2).expect("slot 2");
-        assert_eq!(network.ssid(), "home", "same SSID");
-        assert_eq!(network.password(), "new", "new password");
-        assert_eq!(network.security(), AccessPointSecurity::Sae, "new security");
-        assert!(network.is_enabled(), "network is enabled");
-        assert!(
-            updated.get(0).expect("slot 0").is_empty(),
-            "slot 0 stays empty"
-        );
-    }
-
-    #[test]
-    fn access_point_plan_uses_the_first_empty_slot() {
-        let mut list = AccessPointList::default();
-        list.set(
-            0,
-            AccessPoint::new("existing", AccessPointSecurity::Wpa2Psk, "pass", true).unwrap(),
-        )
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &list, &config_with_wlan("new", "secret"));
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let updated = plan.access_points.as_ref().expect("updates the list");
-        let network = updated.get(1).expect("slot 1");
-        assert_eq!(network.ssid(), "new", "first empty slot");
-        assert_eq!(network.password(), "secret", "new password");
-        assert_eq!(
-            network.security(),
-            AccessPointSecurity::WpaPskSae,
-            "default security"
-        );
-        assert!(network.is_enabled(), "network is enabled");
-        assert_eq!(
-            updated.get(0).expect("slot 0").ssid(),
-            "existing",
-            "slot 0 is preserved"
-        );
-    }
-
-    #[test]
-    fn access_point_plan_reports_a_full_list() {
-        let mut list = AccessPointList::default();
-        let slots = list.iter().count();
-        for slot in 0..slots {
-            list.set(
-                slot,
-                AccessPoint::new(
-                    &format!("net{slot}"),
-                    AccessPointSecurity::Wpa2Psk,
-                    "pass",
-                    true,
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        }
-        let plan = plan_radio(&valid_settings(), &list, &config_with_wlan("new", "secret"));
-        assert!(plan.access_points.is_none(), "no access point update");
-        assert!(
-            plan.blockers.iter().any(|blocker| blocker.contains("full")),
-            "reports the full list: {:?}",
-            plan.blockers
-        );
-    }
-
-    #[test]
-    fn valid_gateway_callsign_accepts_short_and_suffixed_forms() {
-        assert!(valid_gateway_callsign("W1AW"), "short callsign is valid");
-        assert!(
-            valid_gateway_callsign("W1AW   Z"),
-            "suffixed callsign is valid"
-        );
-        assert!(
-            !valid_gateway_callsign("W1AW   G"),
-            "reserved suffix G is rejected"
-        );
-        assert!(
-            valid_gateway_callsign("W1AW    "),
-            "trailing spaces are trimmed before validation"
-        );
-        assert!(!valid_gateway_callsign(""), "empty callsign is rejected");
-        assert!(
-            !valid_gateway_callsign("W1AW   ZZ"),
-            "more than eight characters is rejected"
-        );
-    }
-
-    #[test]
-    fn callsign_slot_maps_menu_651_selection() {
-        assert_eq!(
-            callsign_slot("Callsign 1"),
-            Some(Setting::DvGatewayMyCallsign1),
-            "slot 1"
-        );
-        assert_eq!(
-            callsign_slot("Callsign 6"),
-            Some(Setting::DvGatewayMyCallsign6),
-            "slot 6"
-        );
-        assert_eq!(callsign_slot("Callsign 7"), None, "unknown slot");
-    }
-
-    #[test]
-    fn callsign_plan_selects_a_valid_slot_when_the_selected_slot_is_empty() {
-        let settings = clear_field(
-            &valid_settings(),
-            "dv.MyCallsignDvGatewayList[0].MyCallsignDvGateway",
-        );
-        let settings = settings
-            .plan([Setting::DvGatewayMyCallsign3.to("K1ABC  C").unwrap()])
-            .unwrap()
-            .after()
-            .clone();
-        let plan = plan_radio(
-            &settings,
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let selection = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayMyCallsign)
-            .expect("selects the valid slot");
-        assert_eq!(selection.value().as_str(), "Callsign 3", "selects slot 3");
-        assert!(
-            !plan
-                .changes
-                .iter()
-                .any(|change| change.setting() == Setting::DvGatewayMyCallsign1),
-            "does not write the default callsign: {:?}",
-            plan.descriptions
-        );
-
-        let unrecognized = patch_field_byte(&settings, "dv.MyCallsignSelectDvGateway", 0xFF);
-        let plan = plan_radio(
-            &unrecognized,
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let selection = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayMyCallsign)
-            .expect("selects the valid slot");
-        assert_eq!(
-            selection.value().as_str(),
-            "Callsign 3",
-            "unrecognized selection scans slots"
-        );
-    }
-
-    #[test]
-    fn non_open_wlan_without_password_reports_a_blocker() {
-        let config = Config {
-            wlan_ssid: Some("home".to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &AccessPointList::default(), &config);
-        assert!(plan.access_points.is_none(), "no access point update");
-        assert!(
-            plan.blockers
-                .iter()
-                .any(|blocker| blocker.contains("password")),
-            "reports the missing password: {:?}",
-            plan.blockers
-        );
-
-        let open = Config {
-            wlan_ssid: Some("home".to_owned()),
-            wlan_security: Some(WlanSecurity::Open),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &AccessPointList::default(), &open);
-        assert!(
-            plan.blockers.is_empty(),
-            "open needs no password: {:?}",
-            plan.blockers
-        );
-        let updated = plan.access_points.as_ref().expect("plans an access point");
-        assert_eq!(
-            updated.get(0).unwrap().security(),
-            AccessPointSecurity::Open,
-            "open security"
-        );
-    }
-
-    #[test]
-    fn lowercase_callsign_normalizes_and_derives_gateway() {
-        assert_eq!(
-            derive_gateway_callsign("w1aw   a"),
-            "W1AW   B",
-            "normalizes before deriving"
-        );
-        let settings = clear_field(&valid_settings(), "dv.GatewayCallsign");
-        let config = Config {
-            callsign: Some("k1abc  c".to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(
-            &settings,
-            &access_points_with(usable_access_point()),
-            &config,
-        );
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let my = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayMyCallsign1)
-            .expect("plans the normalized MY callsign");
-        assert_eq!(my.value().as_str(), "K1ABC  C", "uppercase MY callsign");
-        let gateway = plan
-            .changes
-            .iter()
-            .find(|change| change.setting() == Setting::DvGatewayCallsign)
-            .expect("plans the derived gateway callsign");
-        assert_eq!(
-            gateway.value().as_str(),
-            "K1ABC  D",
-            "derives from the normalized MY callsign"
-        );
-    }
-
-    #[test]
-    fn gateway_suffix_comparison_normalizes_callsigns() {
-        assert!(
-            !gateway_suffix_differs("w1aw   a", "W1AW   A"),
-            "lowercase suffix equals uppercase"
-        );
-        assert!(
-            !gateway_suffix_differs("W1AW   A", " w1aw   a "),
-            "trimmed lowercase suffix equals uppercase"
-        );
-        assert!(
-            gateway_suffix_differs("W1AW   A", "W1AW   B"),
-            "different suffixes differ"
-        );
-        let config = Config {
-            callsign: Some("W1AW   A".to_owned()),
-            gateway_callsign: Some("w1aw   a".to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(
-            &valid_settings(),
-            &access_points_with(usable_access_point()),
-            &config,
-        );
-        assert!(
-            plan.blockers
-                .iter()
-                .any(|blocker| blocker.contains("suffix must differ")),
-            "reports the equal suffix: {:?}",
-            plan.blockers
-        );
-    }
-
-    #[test]
-    fn access_point_update_preserves_unknown_bytes() {
-        let mut configuration = access_point_configuration();
-        {
-            let bytes = configuration.bytes_mut(ACCESS_POINT_LIST).unwrap();
-            let entry = &mut bytes[..128];
-            entry[..4].copy_from_slice(b"home");
-            entry[32] = 0;
-            entry[33..40].copy_from_slice(b"oldpass");
-            entry[97] = 1;
-            for byte in &mut entry[98..128] {
-                *byte = 0xAB;
-            }
-        }
-        let list = AccessPointList::read(&configuration).unwrap();
-        let config = Config {
-            wlan_ssid: Some("home".to_owned()),
-            wlan_password: Some("newpass".to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &list, &config);
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let updated = plan.access_points.as_ref().expect("updates the list");
-        let mut stored = access_point_configuration();
-        updated.store(&mut stored).unwrap();
-        let bytes = stored.bytes(ACCESS_POINT_LIST).unwrap();
-        assert_eq!(&bytes[98..128], &[0xAB; 30], "unknown bytes preserved");
-        assert_eq!(
-            updated.get(0).unwrap().password(),
-            "newpass",
-            "password updated"
-        );
-    }
-
-    #[test]
-    fn single_wlan_flag_updates_the_first_usable_slot() {
-        let mut list = AccessPointList::default();
-        list.set(
-            0,
-            AccessPoint::new("home", AccessPointSecurity::Wpa2Psk, "old0", false).unwrap(),
-        )
-        .unwrap();
-        list.set(
-            1,
-            AccessPoint::new("home", AccessPointSecurity::Sae, "old1", true).unwrap(),
-        )
-        .unwrap();
-        let config = Config {
-            wlan_password: Some("new".to_owned()),
-            ..Config::default()
-        }
-        .resolve(PathBuf::from("config.toml"))
-        .unwrap();
-        let plan = plan_radio(&valid_settings(), &list, &config);
-        assert!(plan.blockers.is_empty(), "no blockers: {:?}", plan.blockers);
-        let updated = plan.access_points.as_ref().expect("updates the list");
-        let slot0 = updated.get(0).unwrap();
-        assert_eq!(slot0.password(), "old0", "disabled duplicate unchanged");
-        assert!(!slot0.is_enabled(), "disabled duplicate stays disabled");
-        let slot1 = updated.get(1).unwrap();
-        assert_eq!(slot1.password(), "new", "usable slot updated");
-        assert_eq!(
-            slot1.security(),
-            AccessPointSecurity::Sae,
-            "security preserved"
-        );
-    }
-
-    #[test]
-    fn plan_lines_print_each_plan_item_once() {
-        let empty = plan_radio(
-            &valid_settings(),
-            &access_points_with(usable_access_point()),
-            &default_config(),
-        );
-        let lines = plan_lines(&empty);
-        assert_eq!(
-            lines,
-            vec!["No changes planned".to_owned()],
-            "empty plan prints once"
-        );
-
-        let settings = patch_field_byte(&valid_settings(), "dv.DvGatewayModeDvGateway", 1);
-        let blocked = plan_radio(&settings, &AccessPointList::default(), &default_config());
-        let lines = plan_lines(&blocked);
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("Menu 650"))
-                .count(),
-            1,
-            "blocker printed once: {lines:?}"
-        );
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("Menu 711"))
-                .count(),
-            1,
-            "WLAN blocker printed once: {lines:?}"
-        );
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.as_str() == "Blockers:")
-                .count(),
-            1,
-            "blocker heading printed once: {lines:?}"
-        );
-
-        let reset = plan_radio(
-            &empty_settings(),
-            &AccessPointList::default(),
-            &config_with_wlan("home", "secret"),
-        );
-        let lines = plan_lines(&reset);
-        assert_eq!(
-            lines.len(),
-            reset.descriptions.len() + 1,
-            "planned changes printed once: {lines:?}"
-        );
-    }
-
     #[test]
     fn uninstall_script_restores_shadow_permissions_and_wants_link() {
         let mut state = sample_state();
@@ -3818,76 +2278,6 @@ mod tests {
                 "cp -a /etc/dropbear.backup-test/ex5240-head.sh /etc/profile.d/ex5240-head.sh && chmod 755 /etc/profile.d/ex5240-head.sh"
             ),
             "panel profile restore: {script}"
-        );
-    }
-
-    #[test]
-    fn prepare_state_resets_per_install_fields_and_preserves_identity() {
-        use kenwood_tmd750::types::{FirmwareIdentity, RadioModel, RadioType};
-
-        let mut existing = sample_state();
-        existing.installed_files.push("/etc/old".to_owned());
-        existing.added_files.push("/etc/shadow".to_owned());
-        existing.original_passwd = Some("old".to_owned());
-        existing.p19_backup_dir = Some("/etc/dropbear.backup-old".to_owned());
-        existing.host_key_fingerprint = Some("SHA256:old".to_owned());
-        existing.backup_files.push("old.d750".to_owned());
-        let config = Config::default()
-            .resolve(PathBuf::from("config.toml"))
-            .unwrap();
-        let ssh_key = SshKey {
-            private_path: PathBuf::from("/tmp/key"),
-            public_path: PathBuf::from("/tmp/key.pub"),
-            public_key: "ssh-ed25519 AAAA".to_owned(),
-            fingerprint: "SHA256:new".to_owned(),
-        };
-        let identity = RadioIdentity {
-            identity: kenwood_tmd750::Identity {
-                model: RadioModel::TmD750,
-                firmware: FirmwareIdentity::new("1.03").unwrap(),
-                radio_type: RadioType::new("K,2,1").unwrap(),
-            },
-            gateway: DvGatewayMode::Off,
-            port: "/dev/tty".to_owned(),
-        };
-        let copies = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
-        let inputs = StateInputs {
-            config: &config,
-            ssh_key: &ssh_key,
-            identity: &identity,
-            payload: "payload",
-            original_primary: "primary",
-            original_copies: &copies,
-            write_backup: "new.d750",
-        };
-        let state = prepare_state(Some(existing), &inputs).unwrap();
-        assert_eq!(
-            state.radio.ip,
-            Some(Ipv4Addr::new(192, 168, 1, 42)),
-            "radio IP is preserved"
-        );
-        assert_eq!(
-            state.radio.mac.as_deref(),
-            Some("aa:bb:cc:dd:ee:ff"),
-            "radio MAC is preserved"
-        );
-        assert!(state.installed_files.is_empty(), "installed files reset");
-        assert!(state.added_files.is_empty(), "added files reset");
-        assert_eq!(state.original_passwd, None, "original passwd reset");
-        assert_eq!(state.p19_backup_dir, None, "backup dir reset");
-        assert_eq!(state.host_key_fingerprint, None, "fingerprint reset");
-        assert_eq!(
-            state.original_primary_field, "primary",
-            "original primary updated"
-        );
-        assert_eq!(state.original_copies, ["a", "b", "c"], "copies updated");
-        assert!(
-            state.backup_files.contains(&"old.d750".to_owned()),
-            "backup history kept"
-        );
-        assert!(
-            state.backup_files.contains(&"new.d750".to_owned()),
-            "new backup recorded"
         );
     }
 

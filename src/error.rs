@@ -55,18 +55,32 @@ pub enum Error {
     /// TOML could not be written.
     #[error(transparent)]
     TomlSerialize(#[from] toml::ser::Error),
-    /// A radio operation failed.
+    /// A call to the radio failed. The message says whether anything was written,
+    /// where the backup is and what to do next.
     #[error(transparent)]
-    Radio(#[from] kenwood_tmd750::Error),
-    /// A USB radio operation failed.
+    Radio(#[from] kenwood_tmd750::TmD750Error),
+    /// No TM-D750 was found on USB, or the port is not one of a TM-D750.
     #[error(transparent)]
-    UsbRadio(#[from] kenwood_tmd750::UsbRadioError),
-    /// No USB radio was found or selected, or the port is not a TM-D750.
+    Find(#[from] kenwood_tmd750::tm_d750::FindError),
+    /// The radio needs something that only the user can decide. Nothing was
+    /// written.
+    #[error("the radio is not ready for install, and nothing was written:\n- {}", blockers.join("\n- "))]
+    NotReady {
+        /// What to do before the next install, one line each.
+        blockers: Vec<String>,
+    },
+    /// The settings that the radio holds could not be read.
     #[error(transparent)]
-    Find(#[from] kenwood_tmd750::usb::FindError),
-    /// A transport operation failed.
+    Settings(#[from] kenwood_tmd750::settings::SettingsError),
+    /// The Wi-Fi networks of the radio could not be read or stored.
     #[error(transparent)]
-    Transport(#[from] kenwood_transport::TransportError),
+    Networks(#[from] kenwood_tmd750::memory::AccessPointError),
+    /// The changes to the settings do not go together.
+    #[error(transparent)]
+    Changes(#[from] kenwood_tmd750::settings::PlanError),
+    /// A setting does not accept a value.
+    #[error(transparent)]
+    Value(#[from] kenwood_tmd750::settings::InvalidValue),
     /// An SSH key could not be parsed or encoded.
     #[error(transparent)]
     SshKey(#[from] ssh_key::Error),
@@ -120,9 +134,6 @@ pub enum Error {
     /// The local HTTP server failed.
     #[error("{0}")]
     Server(String),
-    /// The radio is not a supported write target.
-    #[error("{0}")]
-    UnsupportedRadio(String),
     /// A URL payload or field is invalid.
     #[error("{0}")]
     Url(String),
