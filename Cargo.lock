@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "tmd750-linux"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "cli-console",

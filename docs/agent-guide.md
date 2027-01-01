@@ -6,10 +6,11 @@ from failures. For the human-facing version of the same material, see
 `docs/getting-started.md`, `docs/troubleshooting.md`, and `docs/recovery.md`.
 
 The [Verified on table](../README.md#verified-on) records live runs of versions
-0.1 and 0.2.0 on firmware 1.03, on a previously modified radio; the independent
-USB configuration reads are in [Testing](testing.md#independent-usb-backup). No
-live run on v1.02 is recorded. See [Testing](testing.md) for automated results
-and the gaps. Report only observed output and label inferences.
+0.1, 0.2.0 and 0.3.0 on firmware 1.03, on a previously modified radio; the
+independent USB configuration reads are in
+[Testing](testing.md#independent-usb-backup). No live run on v1.02 is recorded.
+See [Testing](testing.md) for automated results and the gaps. Report only
+observed output and label inferences.
 
 ## The user's goal
 
