@@ -1,9 +1,8 @@
 # Recovery
 
 This page covers restoring the reflector hosts URL, removing installed files
-and recovering from failures. Restoring the URL leaves other settings
-unchanged. [Uninstall](#uninstall) has limits on previously modified radios.
-Neither `restore-url` nor `uninstall` returns the radio to factory condition.
+and recovering from failures. Neither `restore-url` nor `uninstall` returns the
+radio to factory condition; [Uninstall](#uninstall) says what stays.
 
 ## Quick reference
 
@@ -14,7 +13,8 @@ Neither `restore-url` nor `uninstall` returns the radio to factory condition.
 | Want to remove SSH access | `tmd750-linux uninstall` |
 | SSH fails after a reboot | Wait for the microphone LEDs to turn off, press power if needed, then run `tmd750-linux status` |
 | Radio unreachable on the network | Serial console or host-file injection |
-| p19 damaged or full | Check with `e2fsck`, restore from backup |
+| p19 damaged | Check it with [`e2fsck`](#checking-p19-with-e2fsck) |
+| p19 full | Remove the [backups of earlier versions](#backups-of-earlier-versions) |
 | Firmware update failed | Boot the v1.02 slot |
 | Lost the SSH key | Rerun `tmd750-linux install` with a new key |
 
@@ -40,22 +40,36 @@ An export generated from a partial read can contain `0xFF`
 ## Restore the reflector hosts URL
 
 The installer saves the original URL before it writes the temporary one. It
-restores it at the end of an install, and tries to when a step fails.
+restores it at the end of an install, after a failed step and after Ctrl-C. When
+that does not work, or a second Ctrl-C ended the program, it prints these steps.
 
-**With the tool (preferred).** Connect the radio by USB and run:
+**With the tool (preferred).** Turn the radio off and on, turn WLAN (Menu 710)
+off, connect the radio by USB and run:
 
 ```sh
 tmd750-linux restore-url
 ```
 
-The command puts the URL that `state.json` names back into the profile it was
-taken from, and saves what the radio held in `backups/before-restore-*.d750`.
-The radio starts again. When the URL is back already, the command says so and
-does not need the radio. Use `--state-dir` if you installed with a custom state
-directory, and `--port` if the USB port is not found automatically.
+Then turn WLAN on again. The command puts the URL that `state.json` names back
+into the profile it was taken from, and saves what the radio held in
+`backups/before-restore-*.d750`. The radio starts again. When the URL is back
+already, the command says so and does not need the radio. Use `--state-dir` if
+you installed with a custom state directory, and `--port` if the USB port is not
+found automatically.
+
+The command writes only over a temporary URL. Another one, which you have stored
+since the install, stays and counts as the original one. A radio with another
+serial number than the one in the state is refused; connect the right one.
+
+A state file of version 0.1.1 can name an original URL of which the radio's
+shell would run a part, for example one with a `;`, a `&` or a space. The
+command does not store such a URL. It stores the factory URL in the place of the
+temporary one, and ends with an error that names the original. `tmd750-repl` can
+store it with `--allow-shell-commands`.
 
 **Without the state file.** Run `tmd750-linux install` again. It recognizes the
-temporary URL and restores the factory one at the end:
+temporary URL, also one [stored by hand](#host-file-injection-recovery), and
+restores the factory one at the end:
 
 ```text
 https://www.kenwood.com/jp/products/amateur/mobile/image/xlx_hostfile.txt
@@ -69,11 +83,14 @@ the setting is `Reflector Hosts URL`, or `Reflector Hosts URL 2` when
 **From a `.d750` backup.** The `backups` folder in the state directory can
 hold several `.d750` files. The `before-install-*.d750` of the first install
 holds the original URL; a `before-restore-*.d750` holds the temporary one.
-Importing a whole file changes other settings too; see
+Version 0.1.1 named them otherwise: its first `settings-*.d750` and
+`url-write-*.d750` hold the original URL, and `url-restore-*.d750` the temporary
+one. Importing a whole file changes other settings too; see
 [Choosing a backup](#choosing-a-backup).
 
-**Check the result.** `tmd750-linux status` says whether the URL matches the
-original.
+**Check the result.** `tmd750-linux status` says whether the original URL is
+back. It reads the radio for that as long as the state names a temporary URL,
+and goes by its record after that.
 
 ## Host-file injection recovery
 
@@ -106,7 +123,7 @@ answers on USB, is on Wi-Fi and can reach a computer or server.
    above. The `;` chain fetches and sources `/p` as root.
 4. Use the script to run the commands you need, such as
    `systemctl status dropbear.service`, `cat /etc/passwd`,
-   `e2fsck -fn` or copying files from a backup.
+   `e2fsck -fn`.
 5. When you are done, turn WLAN off again and restore the original URL with a
    new backup. `tmd750-linux restore-url` does not know a URL that you stored by
    hand. The first backup has the original one:
@@ -154,70 +171,75 @@ Typical repairs:
   executable, run
   `LD_LIBRARY_PATH=/etc/dropbear/lib /etc/dropbear/dropbear -V`, and check
   the unit and drop-in files.
-- **Root home wrong:** edit `/etc/passwd` so the `root:` line ends with
-  `/etc/dropbear/home`, or restore the backup.
+- **Login with the key refused:** Dropbear looks for the key in root's home. Set
+  the sixth field of the `root:` line in `/etc/passwd` to it:
+  `root:x:0:0:root:/etc/dropbear/home:/bin/sh`. Leave the other fields as they
+  are.
 - **URL wrong:** run `tmd750-linux restore-url` over USB.
 - **p19 damaged:** see the next sections.
 
 The serial console is root-equivalent access. Anyone with physical access to
 the radio and the console can log in; see [Security](security.md).
 
-## p19 backups and restore
+## The original files
 
-The installer keeps backups in two places:
+The installer edits two files of the firmware: root's home in `/etc/passwd`, and
+the [guard](#panel-profile-guard) in `/etc/profile.d/ex5240-head.sh`. Before the
+first change on p19 it saves both in `state.json` on your computer, as
+`original_passwd` and `original_head_profile`. A later install keeps that
+record. No install makes a backup on the radio.
 
-- **On your computer:** the state directory holds `state.json`, the `backups`
-  folder with `.d750` backups of the radio's settings, and the dedicated
-  `known_hosts` file. It does not hold copies of the p19 files.
-- **On the radio:** before writing, the installer saves the existing p19 files
-  (`/etc/passwd`, `/etc/shadow`, existing `/etc/dropbear` files, the unit, the
-  wants symlink, the drop-in, `armhf.conf`, `ld.so.cache` and
-  `/etc/profile.d/ex5240-head.sh`) under
-  `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on p19. The state
-  records that path in `p19_backup_dir`. If p19 is reformatted or damaged,
-  these copies are lost.
+`uninstall` takes the edits out of the two files, and the
+[manual removal](#uninstall) does it with two commands. Neither needs the
+record, unless root had another home than `/home/root` before the first install.
 
-To restore individual files from the serial console, copy them back from the
-backup directory:
+The state directory also holds the `.d750` backups of the radio's settings, in
+`backups`, and the dedicated `known_hosts` file.
 
-```sh
-ls -la /etc/dropbear.backup-*
-cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/passwd /etc/passwd
-```
+### Backups of earlier versions
 
-To take a full p19 image for safekeeping, find the p19 partition with
-`cat /proc/partitions` and copy it from the serial console:
+Version 0.2.0 and earlier made a backup on the radio at each install, in
+`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`. It has a copy of
+`/etc/shadow` and, after a second install, of `/etc/dropbear`, which is about
+2.65 MB. Nothing uses these directories, and p19 has 50 MiB. List them over SSH
+or in the serial console, and remove each by its full name:
 
 ```sh
-dd if=/dev/<p19-partition> of=/tmp/p19.img bs=1M
+ls -d /etc/dropbear.backup-*
+rm -r /etc/dropbear.backup-<timestamp>-<pid>-<counter>
 ```
 
-Copy `/tmp/p19.img` off the radio (for example with `scp` over SSH or a USB
-stick). To restore an image, write it back to the same partition and reboot.
-Only write to the partition you identified as p19.
+### A copy of p19
 
-If p19 is full, remove old `/etc/dropbear.backup-*` directories or unused
-files, then rerun the installer.
+To keep a copy of p19 on your computer, read its files over SSH. This was not
+tried on a radio:
+
+```sh
+ssh -i ~/.ssh/tmd750-linux_ed25519 root@192.168.1.42 \
+  "tar -C /mnt -cf - upper" > p19.tar
+```
+
+The archive has the radio's password file and SSH host key; keep it private. Do
+not copy the partition itself with `dd` while the radio runs. It is mounted, so
+an image of it can be inconsistent, and writing one back damages the file
+system.
 
 ## Panel profile guard
 
-The installer wraps the `ex5240-Head_main` launch in
-`/etc/profile.d/ex5240-head.sh` so an interactive SSH login does not start a
-second panel program. The original file is saved in the p19 backup directory
-as `ex5240-head.sh`. To restore it manually:
+The installer puts a guard in front of `/etc/profile.d/ex5240-head.sh` so an
+interactive SSH login does not start a second panel program. To take it out
+manually:
 
 ```sh
-cp -a /etc/dropbear.backup-<timestamp>-<pid>-<counter>/ex5240-head.sh /etc/profile.d/ex5240-head.sh
-chmod 755 /etc/profile.d/ex5240-head.sh
+sed -i '/^if ps -ef | grep -q "\[e\]x5240-Head_main" ||/d' /etc/profile.d/ex5240-head.sh
 ```
 
 To apply the guard manually when the installer is unavailable, back up the
-script and replace the launch line with:
+script and insert this line before all others, or after a first line that begins
+with `#!`:
 
 ```sh
-if ! ps -ef | grep -q "[e]x5240-Head_main"; then
-    /usr/bin/ex5240-Head_main -diSTM0 &
-fi
+if ps -ef | grep -q "[e]x5240-Head_main" || grep -q " /mnt ext4 " /proc/mounts; then return; fi
 ```
 
 Check the script with `sh -n /etc/profile.d/ex5240-head.sh` and verify that
@@ -265,61 +287,69 @@ the panel switches; avoid power loss during the update. See
 
 ## Uninstall
 
-**With the tool.** Connect the radio by USB unless the original URL is back
-already, and run:
+**With the tool.** Turn the radio on, connect it by USB unless the original URL
+is back already, and run:
 
 ```sh
 tmd750-linux uninstall
 ```
 
-The uninstaller removes the installed files, unit, drop-in and wants link,
-restores `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` from the saved
-originals, removes `armhf.conf` and the files it added (`/etc/shadow`,
-`ld.so.cache`), and stops Dropbear last. Stopping Dropbear last lets the SSH
-session running the cleanup finish before the service cgroup is stopped. Then
-it restores the original URL, unless that is done already. It saves the cleanup
-state before that, so a failed URL restore does not lose the cleanup result.
-The command prints the removed paths and whether passwd was restored. Your
-private key stays on your computer. The dedicated `known_hosts` file in the
-state directory is removed when SSH cleanup succeeds, so the next install
-accepts a new host key.
+Over SSH it does this:
 
-On a radio that was already modified before the installer ran, the saved
-`/etc/passwd` is the already-edited file; `uninstall` restores that, so root's
-home stays `/etc/dropbear/home`, and prints a note about it. The pre-install
-`armhf.conf`, if any, is in the `/etc/dropbear.backup-*` directory on the
-radio; `uninstall` removes the installed `armhf.conf` and does not restore the
-backup automatically. Shadow and `ld.so.cache` restores preserve their modes,
-and a pre-existing wants symlink is restored from the backup.
+- It removes `/etc/dropbear`, the unit, the wants link, the drop-in and
+  `armhf.conf`. Your own files in root's home stay in `/etc/dropbear/home`.
+- It takes its edits out of `/etc/passwd` and `/etc/profile.d/ex5240-head.sh`.
+  Root gets the home directory from before the first install, or `/home/root`
+  when no record has it. Other changes in these files stay.
+- It removes the copies of `/etc/shadow` and `/etc/ld.so.cache` that the state
+  records as added. A password that you have set for root goes with the first.
+- It stops Dropbear last, so that its own session gets to the end.
+
+Then it restores the original URL, unless that is done already, and prints what
+it did and what stays:
+
+- the settings that an install can change, in Menus 651, 660, 661, 662, 664,
+  710, 711, 980 and 986. The backup that it names has their earlier values.
+- a copy of `/etc/shadow` or `/etc/ld.so.cache` of which no install has recorded
+  that it added it, and the [backups of earlier
+  versions](#backups-of-earlier-versions).
+- your private key, the state file and the `.d750` backups on your computer.
+
+If the radio does not answer over SSH within 15 seconds, the command still
+restores the URL, keeps its record of the installed files and exits with 1. Run
+it again when SSH works. When a first install ended before SSH did, run
+`tmd750-linux install` again and then `uninstall`.
 
 `status` and `uninstall` use the key path and SSH port recorded in the state
-file. Pass `--identity`, `--ssh-port`, `--radio-ip`, `--state-dir` or `--port`,
-or set the matching environment variable or configuration file value, to
-override them. An explicit `--radio-ip` takes precedence over the address
-recorded in the state file.
+file, and look for the radio by its WLAN MAC address in the ARP table and at the
+recorded address. `--identity`, `--ssh-port`, `--radio-ip`, `--state-dir` and
+`--port`, or the matching environment variable or configuration file value,
+override that. `uninstall` changes nothing when it reaches a radio with another
+MAC address than the one in the state, unless `--radio-ip` names it.
 
-**Manual removal.** If the tool cannot reach the radio, remove the changes
-from the serial console or an SSH session:
+**Manual removal.** If the tool cannot reach the radio, remove the changes from
+the serial console:
 
 ```sh
 rm -f /etc/systemd/system/dropbear.service
 rm -f /etc/systemd/system/multi-user.target.wants/dropbear.service
 rm -f /etc/systemd/system/wpa_supplicant@wlan0.service.d/10-dropbear.conf
 rm -rf /etc/dropbear
-cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/passwd /etc/passwd
-cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/ex5240-head.sh /etc/profile.d/ex5240-head.sh
-chmod 755 /etc/profile.d/ex5240-head.sh
+sed -i '/^root:/s|:/etc/dropbear/home:|:/home/root:|' /etc/passwd
+sed -i '/^if ps -ef | grep -q "\[e\]x5240-Head_main" ||/d' /etc/profile.d/ex5240-head.sh
 rm -f /etc/ld.so.conf.d/armhf.conf
 systemctl daemon-reload
 systemctl --no-block stop dropbear.service
 ```
 
-Run the removals and passwd restore before stopping Dropbear. Stopping
-Dropbear from an SSH session that runs under its service cgroup can kill the
-shell before the remaining commands run; `--no-block` lets the command return
-before the session is torn down. Remove `/etc/shadow` and `/etc/ld.so.cache`
-only if the installer added them and the backups show they were not present
-before. Restore the reflector hosts URL as described above. Reboot the radio
+`/home/root` is root's home in the firmware. If it was another one before the
+first install, `original_passwd` in [`state.json`](#the-original-files) has it.
+In an SSH session, keep the order: the last command can end the session.
+
+The copies of `/etc/shadow` and `/etc/ld.so.cache` on p19 do no harm. Remove
+them only as `/mnt/upper/shadow` and `/mnt/upper/ld.so.cache`, and only if the
+installer added them; removing `/etc/shadow` itself would hide the factory file
+as well. Restore the reflector hosts URL as described above. Reboot the radio
 when done.
 
 ## Lost or changed SSH key

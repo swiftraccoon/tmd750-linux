@@ -21,8 +21,8 @@ Use `--config <PATH>` (a global flag) to read a specific configuration file
 instead of the default path. Use `tmd750-linux config --print-default` to
 print the example configuration, and `tmd750-linux config --init` to write it
 to the configuration path if the file does not exist yet. Running
-`tmd750-linux config` with no flags prints the effective configuration and
-the resolved config path, state directory and identity.
+`tmd750-linux config` with no flags prints the effective configuration, without
+the Wi-Fi password, and the resolved config path, state directory and identity.
 
 ## Settings
 
@@ -30,13 +30,13 @@ the resolved config path, state directory and identity.
 | --- | --- | --- | --- | --- | --- |
 | USB port | `port` | `TMD750_LINUX_PORT` | `--port <PATH>` | automatic | Serial port for the radio. Automatic prefers the main unit and falls back to the panel port. |
 | Laptop IP | `laptop_ip` | `TMD750_LINUX_LAPTOP_IP` | `--laptop-ip <IP>` | default route address | IPv4 address the radio uses to reach your computer. |
-| Radio IP | `radio_ip` | `TMD750_LINUX_RADIO_IP` | `--radio-ip <IP>` | from the HTTP request, then ARP | SSH address used for verification and status. For `status` and `uninstall`, an explicit value takes precedence over the address recorded in the state file; `install` also tries it as an SSH candidate. |
+| Radio IP | `radio_ip` | `TMD750_LINUX_RADIO_IP` | `--radio-ip <IP>` | automatic | SSH address. `install` tries it after the address from which the radio contacted the computer. `status` and `uninstall` try only this address when it is set; otherwise those that the ARP table has for the radio's MAC address, then the one in the state file. |
 | SSH identity | `identity` | `TMD750_LINUX_IDENTITY` | `--identity <PATH>` | `~/.ssh/tmd750-linux_ed25519` | Private key to use and install. Generated if missing; never overwritten. The path is recorded in the state and used by `status` and `uninstall` unless overridden. |
 | Probe URL | `probe_url` | `TMD750_LINUX_PROBE_URL` | `--probe-url <URL>` | `http://<laptop-ip>:<http-port>/x` | First URL in the injected payload. It must start with `http://` or `https://` and is shell-quoted in the payload. |
 | HTTP port | `http_port` | `TMD750_LINUX_HTTP_PORT` | `--http-port <PORT>` | `0` (automatic) | Port for the installer's local HTTP server. `0` picks a free port. |
 | SSH port | `ssh_port` | `TMD750_LINUX_SSH_PORT` | `--ssh-port <PORT>` | `22` | Port Dropbear listens on and the port used for SSH checks. Recorded in the state and used by `status` and `uninstall` unless overridden. |
 | State directory | `state_dir` | `TMD750_LINUX_STATE_DIR` | `--state-dir <PATH>` | platform data directory | Where the state file, backups and known hosts file are stored. |
-| Timeout | `timeout_seconds` | `TMD750_LINUX_TIMEOUT_SECONDS` | `--timeout <SECONDS>` | `120` | How long to wait for the radio's HTTP request and other waits. SSH waits after a reboot or USB read use at least 600 seconds (10 minutes) because QuickBoot shutdown can take several minutes. |
+| Timeout | `timeout_seconds` | `TMD750_LINUX_TIMEOUT_SECONDS` | `--timeout <SECONDS>` | `120` | How long to wait for the radio to contact the computer. An SSH check after the radio has restarted waits at least 600 seconds (10 minutes), because a QuickBoot shutdown can take several minutes; every other SSH check gives up after about 15 seconds. |
 | Reboot verification | `verify_reboot` | `TMD750_LINUX_VERIFY_REBOOT` | `--no-reboot` (sets false) | `true` | Reboot over SSH and verify the root login and Dropbear restart. The QuickBoot shutdown can take several minutes and does not happen every time; the radio may stay off. Press the power button after the microphone LEDs turn off. The installer prints this instruction and waits at least 600 seconds (10 minutes) for SSH. Use `--no-reboot` to skip the reboot when you will not be at the radio. |
 | Restore URL | `restore_url` | `TMD750_LINUX_RESTORE_URL` | `--keep-url` (sets false) | `true` | Put the original reflector hosts URL back after the install. |
 | Host key mode | `host_key` | `TMD750_LINUX_HOST_KEY` | `--host-key <generate\|bundle>` | `generate` | Generate a unique host key per radio, or keep the bundled host key. |
@@ -44,7 +44,7 @@ the resolved config path, state directory and identity.
 | Gateway callsign | `gateway_callsign` | `TMD750_LINUX_GATEWAY_CALLSIGN` | `--gateway-callsign <CALLSIGN>` | unset | Menu 660 Gateway Callsign; see [Radio settings](#radio-settings). |
 | Repeater server | `repeater_server` | `TMD750_LINUX_REPEATER_SERVER` | `--repeater-server <HOST>` | unset | Menu 661 Gateway RPT Server; see [Radio settings](#radio-settings). |
 | WLAN SSID | `wlan_ssid` | `TMD750_LINUX_WLAN_SSID` | `--wlan-ssid <SSID>` | unset | Name of the Wi-Fi network in Menu 711; see [Wi-Fi network](#wi-fi-network). |
-| WLAN password | `wlan_password` | `TMD750_LINUX_WLAN_PASSWORD` | `--wlan-password <PASSWORD>` | unset | Its password. |
+| WLAN password | `wlan_password` | `TMD750_LINUX_WLAN_PASSWORD` | `--wlan-password <PASSWORD>` | unset | Its password. The shell history and the process list show a flag; see [Supply D-STAR and WLAN settings](#supply-d-star-and-wlan-settings). |
 | WLAN security | `wlan_security` | `TMD750_LINUX_WLAN_SECURITY` | `--wlan-security <MODE>` | unset | Its security: `wpa2`, `wpa2-wpa3`, `wpa3` or `open`. |
 | Verbose output | `verbose` | `TMD750_LINUX_VERBOSE` | `-v`, `--verbose` | `false` | Print HTTP requests (method, path, peer, status) and commands exchanged with the radio. |
 
@@ -81,10 +81,10 @@ Notes:
 - `probe_url` must start with `http://` or `https://` and fit the 96-byte
   printable ASCII URL field. The payload adds the command loop, so the full
   payload must also fit 96 bytes; the installer checks that before writing.
-- `tmd750-linux config` prints round-trippable TOML without `config_path`;
-  the config path is printed on its own line. `config --init` and
-  `config --print-default` conflict. `--init` refuses a path that exists but
-  is not a file.
+- `tmd750-linux config` prints TOML that a configuration file can hold. A
+  comment stands for a set `wlan_password`, and the config path is printed on
+  its own line. `config --init` and `config --print-default` conflict. `--init`
+  refuses a path that exists but is not a file.
 - `status` exits 0 only when the radio is found and SSH succeeds; otherwise it
   prints the report and exits 1.
 - In the configuration file, `host_key` and `wlan_security` values are
@@ -98,7 +98,7 @@ Notes:
 
 `install` sets these in the profile in use. A value that you supply replaces the
 one in the radio; a value that holds nothing valid gets the default. They stay
-in the radio after the install and after `uninstall`.
+in the radio after the install and after `uninstall`, which names their menus.
 
 | Menu | Setting | Value |
 | --- | --- | --- |
@@ -122,7 +122,9 @@ and every value that the radio cannot store is a blocker. The installer prints
 all blockers together and writes nothing while there is one.
 
 `install --check` prints the planned changes and the blockers, and exits 0 only
-when there is no blocker. It writes nothing, but the radio starts again.
+when there is no blocker. It makes none of the changes, but the radio starts
+again. At the panel's USB port, it turns WLAN off while it reads the radio, and
+on again.
 
 ### Wi-Fi network
 
@@ -160,7 +162,7 @@ Global flags, accepted by every command:
 | `--http-port <PORT>` | Local HTTP server port |
 | `--ssh-port <PORT>` | Dropbear listening port |
 | `--state-dir <PATH>` | State and backup directory |
-| `--timeout <SECONDS>` | Wait timeout; SSH waits after a reboot or USB read use at least 600 seconds (10 minutes) |
+| `--timeout <SECONDS>` | Wait for the radio to contact the computer; an SSH check after a restart waits at least 600 seconds (10 minutes) |
 | `--no-reboot` | Skip the final reboot and verification; power-cycle the radio yourself |
 | `--keep-url` | Leave the injected URL in the radio |
 | `--host-key <generate\|bundle>` | Host key mode |
@@ -170,7 +172,7 @@ Global flags, accepted by every command:
 | `--wlan-ssid <SSID>` | Wi-Fi network in Menu 711 to add or change |
 | `--wlan-password <PASSWORD>` | Its password |
 | `--wlan-security <MODE>` | Its security: `wpa2`, `wpa2-wpa3`, `wpa3` or `open` |
-| `--check` | Print the planned changes and blockers and write nothing; the radio starts again; exit 0 only when ready |
+| `--check` | Print the planned changes and blockers and make none of them; the radio starts again; exit 0 only when ready |
 
 `tmd750-linux status` and `tmd750-linux uninstall`:
 
@@ -216,6 +218,9 @@ environment variables apply. An explicit `--config <PATH>` file must exist;
 a missing explicit file is an error. Unknown keys in the file are rejected,
 so a typo does not pass silently.
 
+`config --init` creates the file with mode 600 on Unix, because it can hold the
+Wi-Fi password. Give a file that you create yourself the same mode.
+
 ### State directory
 
 The default state directory is the platform data directory:
@@ -228,19 +233,23 @@ The default state directory is the platform data directory:
 
 The state directory holds:
 
-- the `state.json` file, with the radio identity, key path, SSH port, original
-  URL and where the radio keeps it, the temporary URL while the radio may hold
-  it, `other_lists_backup`, `backup_files`, installed and added file lists, p19
-  backup directory path, original `/etc/passwd` text and host key fingerprint;
+- the `state.json` file, with the radio's identity, serial number and addresses,
+  key path, SSH port, original URL and where the radio keeps it, the temporary
+  URL while the radio may hold it, `other_lists_backup`, `backup_files`,
+  installed and added file lists, the host key fingerprint, and the
+  [two files](recovery.md#the-original-files) that an install edits on p19;
 - the `backups` directory, with what the radio's memory held before the
   installer changed it: `before-install-*.d750` and `before-restore-*.d750`;
-- a dedicated `known_hosts` file used by the installer's SSH checks.
+- a dedicated `known_hosts` file used by the installer's SSH checks;
+- after an install on another radio, a directory `radio-<MAC>` with the
+  `state.json` of the earlier one. Use it with `--state-dir`.
+
+A second install on the same radio keeps the original URL, `/etc/passwd` and
+panel profile of the first one.
 
 The state directory is created with mode 700 on Unix, and `state.json`, its
 temporary file and the backups are written with mode 600. The temporary file has
-a unique name and is renamed into place. The p19 file backups are kept on the
-radio under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in the
-state directory; the state records that path in `p19_backup_dir`.
+a unique name and is renamed into place.
 
 Keep the state directory private to your user account. `before-install-*.d750`
 holds the radio's settings and its Wi-Fi networks with their passwords. The
@@ -326,7 +335,8 @@ version. A typical file looks like this:
 # radio's usable network.
 # wlan_ssid = "my-network"
 
-# WLAN password written to the radio's access point list.
+# WLAN password written to the radio's access point list. The environment
+# variable TMD750_LINUX_WLAN_PASSWORD keeps it out of this file.
 # wlan_password = "my-password"
 
 # WLAN security mode: "wpa2", "wpa2-wpa3", "wpa3", or "open".
@@ -412,7 +422,8 @@ tmd750-linux install --probe-url https://example.com/xlx_hostfile.txt
 
 The first URL in the payload becomes the probe URL. The rest of the payload
 still points at your computer. Keep the whole payload at or under 96 bytes.
-The probe URL must return HTTP 200 for the `;` chain to run.
+The radio downloads the probe URL first and then runs the rest, whatever the
+answer was.
 
 ### Store state in a custom directory
 
@@ -440,16 +451,20 @@ the key changes.
 ### Supply D-STAR and WLAN settings
 
 ```sh
+IFS= read -rs TMD750_LINUX_WLAN_PASSWORD
+export TMD750_LINUX_WLAN_PASSWORD
 tmd750-linux install \
   --callsign "N0CALL A" \
   --gateway-callsign "N0CALL B" \
   --repeater-server dstargateway.org \
   --wlan-ssid MyNetwork \
-  --wlan-password "my password" \
   --wlan-security wpa2-wpa3
+unset TMD750_LINUX_WLAN_PASSWORD
 ```
 
-[Radio settings](#radio-settings) says what each of them replaces.
+`read` waits for the password without showing it. `--wlan-password` takes it
+on the command line instead, where the shell history and the process list show
+it. [Radio settings](#radio-settings) says what each setting replaces.
 
 ### Put settings in the environment
 

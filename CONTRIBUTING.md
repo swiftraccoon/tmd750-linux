@@ -35,7 +35,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo doc --no-deps
-cargo deny check
+cargo deny check -D warnings
 ```
 
 CI also sets `CARGO_BUILD_WARNINGS=deny` and `RUSTDOCFLAGS=-D warnings`, runs
@@ -171,11 +171,13 @@ add Kenwood firmware images or firmware keys.
 4. Tag `v<version>` and push the tag. The release workflow builds macOS
    (arm64, x86_64), Linux (x86_64, aarch64), and Windows (x86_64) binaries and
    uploads them with SHA-256 checksums to the GitHub Release. Linux binaries
-   are built on Ubuntu 22.04 (glibc 2.35) and need `libudev.so.1` at runtime.
+   are built on Ubuntu 22.04 and need glibc 2.35 or newer.
    Every archive includes `LICENSE`, `LICENSES/` (from `bundle/LICENSES/`),
    and `BUNDLE-README.md`.
-5. `cargo install --git https://github.com/swiftraccoon/tmd750-linux` is the
-   fallback installation method.
+5. The fallback installation method is
+   `cargo install --locked --git https://github.com/swiftraccoon/tmd750-linux tmd750-linux`.
+   The package name at the end is needed, because the submodule has packages
+   with binaries too.
 
 `Cargo.lock` is committed and CI uses `--locked`. The `kenwood` submodule is
 pinned; its own CI is separate.

@@ -32,9 +32,9 @@ Properties:
   computer, or answer for the computer's IP, could see or supply commands.
   This is acceptable on a trusted home or lab LAN.
 - **Short-lived.** The installer sends `__quit__` when it is done, and the
-  original URL is restored. The loop is bounded to 300 iterations, runs in a
-  private temporary directory with `umask 077`, and cannot block
-  `ircddbgatewayd` forever.
+  original URL is restored, also after a failed step or Ctrl-C. The loop is
+  bounded to 300 iterations, runs in a private temporary directory with
+  `umask 077`, and cannot block `ircddbgatewayd` forever.
 - **Only active while the temporary URL is set.** After the URL restore and
   restart, the radio no longer contacts your computer. If you use
   `--keep-url`, the radio contacts your computer whenever it downloads the
@@ -52,9 +52,15 @@ The installer saves the radio's original reflector hosts URL, writes the
 temporary payload in its place, and restores the original after SSH works. The
 original URL is kept in the state file and in the `.d750` backup.
 
-While the temporary URL is in place, the radio runs the commands served by
-your computer. If the install is interrupted, the radio may keep contacting
-your computer until you run `tmd750-linux restore-url`.
+While the temporary URL is in place, the radio runs as root what the computer at
+that address serves. The URL stays there when the restore fails, or when a
+second Ctrl-C, a crash or a power loss ends the installer before it. The
+installer then exits with an error; run `tmd750-linux restore-url` as in
+[Recovery](recovery.md#restore-the-reflector-hosts-url).
+
+The installer writes no other URL of which the radio's shell would run a part.
+If the one in use is of that kind, for example with a `;` in it, the install is
+blocked.
 
 ## The SSH key
 
@@ -92,7 +98,7 @@ your computer until you run `tmd750-linux restore-url`.
   Every radio installed this way has the same host key. Use it only when you
   want a known, stable host key, for example in tests.
 - The installer uses a dedicated `known_hosts` file in the state directory for
-  its own verification, so it does not change your personal `~/.ssh/known_hosts`.
+  its own verification, so it does not change your `~/.ssh/known_hosts`.
   It isolates `ssh` from user and global configuration (`-F /dev/null` and an
   empty global known-hosts file), refreshes that entry before verification on
   each install, and accepts a changed host key. The path is quoted for
@@ -111,28 +117,34 @@ Recommendations:
   at the router.
 - Use `--ssh-port` if your network has a policy against port 22.
 - Run `tmd750-linux uninstall` if you no longer need SSH access. It removes
-  the server, the unit, the drop-in and the installed key, and restores the
-  radio's files.
+  the server, the unit, the drop-in and the installed key.
 
 ## What is stored on your computer
 
 The state directory (by default the platform data directory) contains:
 
-- the `state.json` file with the radio identity, key path, SSH port, public
-  key, original and temporary URL, `other_lists_backup`, `backup_files`,
-  installed and added file lists, p19 backup directory path, original
-  `/etc/passwd` text and host key fingerprint;
+- the `state.json` file with the radio's identity, serial number, IP and MAC
+  address, key path, SSH port, public key, original and temporary URL,
+  `other_lists_backup`, `backup_files`, installed and added file lists,
+  `/etc/passwd` and the panel profile from before the first install, and host
+  key fingerprint;
 - `.d750` backups of the radio's settings from before each write.
   `before-install-*.d750` also holds the Wi-Fi networks of the radio with their
   passwords;
-- a dedicated `known_hosts` file.
+- a dedicated `known_hosts` file;
+- a directory `radio-<MAC>` with the state of an earlier radio, after an install
+  on another one.
 
 The state directory is created with mode 700 on Unix, and `state.json`, its
-unique temporary file and the backups are written with mode 600. The p19 file
-backups are kept on the radio under
-`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, not in the state directory.
-The default key path is outside the state directory. Keep the state directory
-private to your user account, and do not share a backup.
+unique temporary file and the backups are written with mode 600. The default key
+path is outside the state directory. Keep the state directory private to your
+user account, and do not share a backup.
+
+A configuration file can hold the Wi-Fi password. `config --init` creates the
+file with mode 600 on Unix, and `config` says only that a password is set. The
+[environment variable](configuration.md#supply-d-star-and-wlan-settings)
+`TMD750_LINUX_WLAN_PASSWORD` keeps it out of the file, the shell history and the
+process list.
 
 ## No firmware or keys in the repository
 
@@ -154,8 +166,14 @@ installer, its documentation and third-party open-source binaries.
 ## Uninstall and key removal
 
 `tmd750-linux uninstall` removes the SSH server and the installed public key
-from the radio, restores `/etc/passwd`, `/etc/profile.d/ex5240-head.sh` and the
-URL, and stops Dropbear last. It saves the cleanup state before restoring the
-URL and removes the dedicated `known_hosts` file in the state directory when
-SSH cleanup succeeds. Your private key stays on your computer. To remove it as
-well, delete the private and public key files yourself.
+from the radio, takes the installer's edits out of `/etc/passwd` and
+`/etc/profile.d/ex5240-head.sh`, and restores the URL. It exits with 1 when it
+could not log in; the server and the key are then still on the radio.
+
+It names the [backups of earlier
+versions](recovery.md#backups-of-earlier-versions) on p19 and leaves them there.
+They have a copy of `/etc/shadow` and, after a second install, of
+`/etc/dropbear` with the host key. Remove them yourself.
+
+Your private key stays on your computer. To remove it as well, delete the
+private and public key files yourself.

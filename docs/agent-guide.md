@@ -5,11 +5,11 @@ system in a Kenwood TM-D750 operation panel, and for diagnosing and recovering
 from failures. For the human-facing version of the same material, see
 `docs/getting-started.md`, `docs/troubleshooting.md`, and `docs/recovery.md`.
 
-The [Verified on table](../README.md#verified-on) records a live run of version
-0.1 on firmware 1.03, on a previously modified radio; the independent USB
-configuration reads are in [Testing](testing.md#independent-usb-backup). No live
-run on v1.02 is recorded. See [Testing](testing.md) for automated results and
-the gaps. Report only observed output and label inferences.
+The [Verified on table](../README.md#verified-on) records live runs of versions
+0.1 and 0.2.0 on firmware 1.03, on a previously modified radio; the independent
+USB configuration reads are in [Testing](testing.md#independent-usb-backup). No
+live run on v1.02 is recorded. See [Testing](testing.md) for automated results
+and the gaps. Report only observed output and label inferences.
 
 ## The user's goal
 
@@ -41,9 +41,11 @@ tmd750-linux install
 ```
 
 The installer prints numbered steps and ends with the private key path, the
-radio IP, the exact `ssh` command, the host key fingerprint, the verification
-result, and the backup and state paths. A successful install with a failed
-reboot verification exits 1 and still prints the manual `ssh` command.
+radio IP, the exact `ssh` command, the host key fingerprint, whether the
+original URL is back, the verification result, and the backup and state paths.
+When SSH works, but the URL is not back or the reboot is not verified, it prints
+all this and exits 1. Do not kill the installer to end it: one Ctrl-C or
+`SIGTERM` makes it put the URL back first, which can take some seconds.
 
 Useful options: `--laptop-ip`, `--radio-ip`, `--port`, `--identity`,
 `--probe-url`, `--http-port`, `--ssh-port`, `--state-dir`, `--timeout`,
@@ -51,8 +53,8 @@ Useful options: `--laptop-ip`, `--radio-ip`, `--port`, `--identity`,
 `--gateway-callsign`, `--repeater-server`, `--wlan-ssid`, `--wlan-password`,
 `--wlan-security` and `--check`. Global options: `--config <PATH>` and
 `-v`/`--verbose`. `install --check` prints the planned changes and blockers and
-exits 0 only when the radio is ready. It writes nothing, but the radio starts
-again.
+exits 0 only when the radio is ready. It makes none of the changes, but the
+radio starts again.
 
 ## Preflight
 
@@ -64,8 +66,11 @@ Check these before running the installer, or let the installer check them:
    it on. With WLAN on, a radio stopped answering in 2 of 27 reads of its
    memory. Nothing is written then; the radio has to be turned off and on.
 4. **Wi-Fi network.** Menu 711 holds a network that the radio joins by itself,
-   or the user supplies `--wlan-ssid` and `--wlan-password`. A stale Wi-Fi
-   password is a known cause of a timeout; supply fresh credentials.
+   or the user supplies `--wlan-ssid` and the password. A stale Wi-Fi password
+   is a known cause of a timeout; supply fresh credentials. Do not ask for the
+   password: have the user put it in `TMD750_LINUX_WLAN_PASSWORD`, as in
+   [Configuration](configuration.md#supply-d-star-and-wlan-settings), and run
+   the installer in that shell.
 5. **Other settings.** The installer sets them;
    [Radio settings](configuration.md#radio-settings) lists them, with the values
    that they take.
@@ -96,76 +101,66 @@ Check these before running the installer, or let the installer check them:
    writes nothing. Otherwise saves the original URL in the state and what it
    read in `backups/before-install-*.d750`, writes the settings and the payload,
    and reads them back. The payload goes to the URL that the radio uses: the
-   number selected in the profile in use. The radio starts again.
+   number selected in the profile in use. The radio starts again. When WLAN is
+   on, a session of about a second turns it off before, with a restart of its
+   own, and the long one turns it on again.
 3. **Wait for the radio.** The HTTP server records the peer address of the
    first `/x` or `/p` request as the radio's IP. The default timeout is 120
-   seconds (`--timeout`). On timeout the installer restores the URL (best
-   effort), keeps the state and backups, and prints troubleshooting steps.
+   seconds (`--timeout`). On timeout the installer restores the URL and says
+   what to check: WLAN and its password, the network, the laptop IP, and the
+   firewall.
 4. **Root command channel.** The radio fetches `/p` and runs the command loop:
    fetch `/cmd`, run it with `/bin/sh`, append an exit marker, post the output
    to `/out`, repeat. The installer sends one command at a time and checks the
    exit marker.
 5. **Install on p19.** Verifies root, `/etc/version` or `/etc/os-release`,
-   the `/etc` overlay with `upperdir=/mnt/upper`, and free space. Checks that
-   `wget` supports `--post-file` or `--post-data`; the `/p`
-   script uses `--post-file` when supported and `--post-data` otherwise. Backs
-   up existing p19 files (`/etc/passwd`, `/etc/dropbear`, the unit, the wants
-   link, the drop-in, `armhf.conf`, `ld.so.cache`, `/etc/shadow`,
-   `/etc/profile.d/ex5240-head.sh`) under
-   `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio and
-   records that path in the state. Downloads the bundle into
-   `/etc/dropbear/...` through temporary files, sets modes, creates the
-   symlinks, verifies SHA-256 against the manifest, and checks
-   `LD_LIBRARY_PATH=/etc/dropbear/lib /etc/dropbear/dropbear -V` and
-   `ld-linux-armhf.so.3 --list`. With `--host-key generate` removes an existing
-   bundled host key (a unique generated key is preserved); with
-   `--host-key bundle` overwrites it with the bundled key. Writes the public
-   key to `/etc/dropbear/home/.ssh/authorized_keys` and
-   `/etc/dropbear/authorized_keys` (600, directories 700). Edits only the
-   home field of the `root:` line in `/etc/passwd` to `/etc/dropbear/home`,
-   writes atomically, and verifies the root line. Copies `/etc/shadow` and
-   `/etc/ld.so.cache` to p19 only if p19 has none. Guards the
-   `ex5240-Head_main` launch in `/etc/profile.d/ex5240-head.sh`, verifies it
-   with `sh -n`, and reads it back. Writes the unit, the wants symlink, the
-   drop-in, and `armhf.conf`. Restarts Dropbear with `systemctl daemon-reload`,
-   stops the service, kills any remaining `dropbear` process, and starts
-   `dropbear.service` so a changed port or host key takes effect, checks
-   `is-active`, the host key, and the `MainPID` process. The unit sets
-   `KillMode=process`. Removes the dedicated
-   `known_hosts` file, verifies SSH from the laptop with the generated key
-   (`id; uname -a`, expect `uid=0(root)`), and records and prints the host key
-   fingerprint. Sends `__quit__` to end the command loop. The state is saved
-   after each mutating step.
+   the `/etc` overlay with `upperdir=/mnt/upper`, free space, and the `wget`
+   post mode. Saves `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` in the
+   state on the laptop, as they were before the first install. Downloads the
+   bundle into `/etc/dropbear/`, verifies its SHA-256 sums, and checks that
+   Dropbear runs with its libraries. Provides the host key as `--host-key` says.
+   Writes the public key to `/etc/dropbear/home/.ssh/authorized_keys` (600,
+   directory 700) and edits root's home in `/etc/passwd` to
+   `/etc/dropbear/home`. Copies `/etc/shadow` and `/etc/ld.so.cache` to p19 only
+   if p19 has none. Puts a guard against a second panel program in front of
+   `/etc/profile.d/ex5240-head.sh`. Writes the unit, the wants symlink, the
+   drop-in, and `armhf.conf`, restarts Dropbear, and checks that it runs. Then
+   verifies SSH from the laptop with the key (`id; uname -a`, expect
+   `uid=0(root)`), records and prints the host key fingerprint, and sends
+   `__quit__` to end the command loop. The state is saved after each mutating
+   step.
+   [Architecture](architecture.md#install-state-machine) has the details.
 6. **Restore the URL.** A second programming session writes the original URL
-   back to the profile and number that the state names. The radio starts again.
-7. **Reboot verification.** Unless `--no-reboot`, waits at least 10 minutes
-   (600 seconds) for SSH, records the Dropbear main PID
-   (`systemctl show -p MainPID --value dropbear.service`) over SSH, runs
-   `systemctl reboot`, and waits at least 10 minutes (600 seconds) for SSH on
-   the verified target, the last IP, the ARP table by the radio's WLAN MAC
-   (refreshed while waiting), `--radio-ip`, and mDNS
-   `stm32mp1-ex5240.local`. A larger `--timeout` extends the wait. The
-   QuickBoot shutdown does not happen every time; the radio may restart on
-   its own or stay off. If it stays off, the user presses the power button
-   once the microphone LEDs turn off. The installer prints this instruction.
-   It accepts a changed Dropbear PID or an observed down and up transition.
-   The radio uses QuickBoot resume, which preserves the kernel boot ID and
-   uptime but resets PIDs. It verifies `id; uname -a` again,
-   checks for root, and uses the verified address in the state, summary,
-   `InstallReport` and printed SSH command. With `--no-reboot`, the user
-   power-cycles the radio later and runs `status`; a state-save failure after
-   a successful reboot is a warning, not a failed reboot.
+   back to the profile and number that the state names, after a short one that
+   turns WLAN off. The radio starts again after each.
+   After a failure it tries once more, unless the radio has to be turned off and
+   on first. If the URL is still not back, it skips the reboot and says what is
+   left to do.
+7. **Reboot verification.** Unless `--no-reboot`, waits for SSH, notes which run
+   of Dropbear answers (main PID, start time, boot ID), runs `systemctl reboot`,
+   and waits until another run answers on the verified target, the last IP, the
+   ARP table by the radio's WLAN MAC (refreshed while waiting), `--radio-ip`, or
+   mDNS `stm32mp1-ex5240.local`. Each wait lasts at least 10 minutes (600
+   seconds), or longer with a larger `--timeout`. The QuickBoot shutdown does
+   not happen every time; the radio may restart on its own or stay off. If it
+   stays off, the user presses the power button once the microphone LEDs turn
+   off. The installer prints this instruction. With `--no-reboot`, the user
+   power-cycles the radio later and runs `status`.
 8. **Final output.** Private key path, radio IP, exact `ssh` command, host key
-   fingerprint, verification result, backup and state paths, and the uninstall
-   command.
+   fingerprint, whether the URL is back, verification result, backup and state
+   paths, and the uninstall command.
 
-If any step after the URL write fails, the installer attempts to restore the
-URL, keeps the state and backups, and prints the failing step and recovery
-commands. Rerunning `install` is idempotent: it restarts Dropbear, updates the
-bundle, key, unit, and drop-in, refreshes the `known_hosts` entry, keeps
-existing state and backups, and does not overwrite the private key. The state
-records the key path and SSH port; `status` and `uninstall` use them unless
-overridden.
+If a step after the URL write fails, or after Ctrl-C, the installer restores the
+URL, keeps the state and backups, and exits with an error. If the URL is not
+back, it prints the steps that are left. A second Ctrl-C ends it at once,
+without the restore.
+
+A second `install` keeps the record of the original URL, `/etc/passwd`, and
+panel profile. It restarts Dropbear, updates the bundle, key, unit, and
+drop-in, refreshes the `known_hosts` entry, and does not overwrite the private
+key. On another radio, it keeps the state of the first one in `radio-<MAC>` in
+the state directory. The state records the key path and SSH port; `status` and
+`uninstall` use them unless overridden.
 
 ## Diagnosis decision tree
 
@@ -176,15 +171,19 @@ tmd750-linux status
 tmd750-linux config
 ```
 
-`status` identifies the radio, says whether the original URL is back, checks the
-key, tries SSH, and prints the `systemctl is-active dropbear.service` state
-(`active`, `inactive`, `failed`, `activating` and so on), `id`, and `uname` when
-reachable. It reads the URL from the radio, which then starts again, only when
-the state names a payload. It uses the key path and SSH port recorded in the
-state unless overridden. An explicit `--radio-ip` takes precedence over the
-state IP; when no IP is known, it falls back to the ARP table by the recorded
-MAC. It exits 0 only when the radio is found and SSH succeeds; otherwise it
-prints the report and exits 1.
+`status` checks the key, tries SSH for up to 15 seconds, and prints the
+`systemctl is-active dropbear.service` state (`active`, `inactive`, `failed`,
+`activating` and so on), `id`, and `uname` when reachable. Then it identifies
+the radio on USB and says whether the original URL is back. It reads the URL
+from the radio, which then starts again, only when the state names a payload.
+It uses the key path and SSH port recorded in the state unless overridden. It
+tries only `--radio-ip` when that is given, or else the addresses that the ARP
+table has for the recorded MAC and then the recorded IP. It does not try SSH
+when no install is recorded. It exits 0 only when the radio is found and SSH
+succeeds; otherwise it prints the report and exits 1.
+
+`config` prints a comment in place of a set Wi-Fi password. Do not print the
+configuration file itself: it can hold the password.
 
 ### Radio not found on USB
 
@@ -244,8 +243,8 @@ prints the report and exits 1.
   NUL bytes, so very large command output should stay below that limit. The
   loop is bounded by iterations, not wall-clock time, and runs commands in a
   private temporary directory with `umask 077`.
-- On timeout the installer restores the URL best effort. Rerun `install`
-  after fixing the network.
+- On timeout the installer restores the URL. Run `install` again after fixing
+  the network.
 
 ### SSH denied (permission denied)
 
@@ -290,8 +289,11 @@ prints the report and exits 1.
 
 ### URL not restored
 
-- `tmd750-linux restore-url` writes the original URL of the state back. It says
-  so when that is done already.
+- An install that exits 1 with `Original URL restored: no` has set up SSH, and
+  only the URL is left to do.
+- `tmd750-linux restore-url` writes the original URL of the state back; see
+  [below](#restore-the-url-from-the-laptop). It says so when that is done
+  already.
 - Without a state file, or for another URL, see
   [Recovery](recovery.md#restore-the-reflector-hosts-url).
 - `--keep-url` leaves the injected URL in the radio on purpose; restore it
@@ -303,19 +305,19 @@ prints the report and exits 1.
   reboot and tries the verified target, the last IP, the ARP table by MAC
   (refreshed while waiting), `--radio-ip`, and mDNS `stm32mp1-ex5240.local`.
   The verified address is used in the state, summary and printed SSH command.
-- Find the new address in the router's DHCP table or with `arp -a` /
-  `ip neigh`, then pass `--radio-ip <IP>` to `install`, `status`, or
-  `uninstall`. For `status` and `uninstall`, an explicit `--radio-ip` overrides
-  the recorded state IP; `install` also tries it as an SSH candidate.
-- SSH directly: `ssh -i ~/.ssh/tmd750-linux_ed25519 root@<new-ip>`.
+- `status` and `uninstall` find the address by the recorded MAC when the ARP
+  table of the computer has it. Otherwise look in the router's DHCP table or
+  with `arp -a` / `ip neigh`, then pass `--radio-ip <IP>`.
+- SSH directly: `ssh -i ~/.ssh/tmd750-linux_ed25519 root@<radio-ip>`.
 
 ### p19 not mounted or full
 
 - The installer checks `/proc/mounts` for the `/etc` overlay with
   `upperdir=/mnt/upper` and checks `df -k /mnt` or `/etc`. If p19 is not
   mounted, it stops and reports it; reboot and retry.
-- p19 is 50 MiB; the bundle is about 2.65 MB. Free space by removing old
-  `/etc/dropbear.backup-*` directories or unused files on p19.
+- p19 is 50 MiB; the bundle is about 2.65 MB. Free space by removing the
+  [backups of earlier versions](recovery.md#backups-of-earlier-versions), by
+  their full names.
 - The v1.03 update auto-formats p19 on a bad ext4 or timeout; check with
   `e2fsck -fn` on the p19 partition from a console.
 
@@ -332,8 +334,8 @@ prints the report and exits 1.
 - Use Windows OpenSSH (`ssh` in `System32\OpenSSH`). If `ssh` rejects the
   private key permissions, restrict the key file ACL to the current user.
 - ARP parsing supports the Windows `arp -a` format.
-- CI tests the core logic on Windows; hardware and emulator tests run on
-  macOS and Linux. Windows support is best effort.
+- CI tests the core logic on Windows; the recorded runs with a radio were made
+  on macOS. Windows support is best effort.
 
 ## Recovery procedures
 
@@ -342,30 +344,25 @@ Exact commands depend on the radio's IP and key path. Use `<radio-ip>` and
 
 ### Restore the URL from the laptop
 
+Have the user turn the radio off and on and WLAN (Menu 710) off first.
+
 ```sh
 tmd750-linux restore-url
 # or, with a config file or explicit port:
 tmd750-linux --config ~/.config/tmd750-linux/config.toml restore-url --port /dev/cu.usbmodemXXXX
 ```
 
-### Restore the URL and check state
-
-```sh
-tmd750-linux status
-tmd750-linux status --radio-ip <radio-ip>
-```
-
-### Reinstall (idempotent)
+### Install again
 
 ```sh
 tmd750-linux install
 tmd750-linux install --laptop-ip <LAN-IP> --radio-ip <radio-ip>
 ```
 
-The private key is never overwritten; an existing key is reused. A reinstall
-restarts Dropbear, applies a changed `--ssh-port` or `--host-key` mode,
-refreshes the dedicated `known_hosts` entry, and tries an explicit `--radio-ip`
-as an SSH candidate.
+An existing private key is reused. The installer restarts Dropbear, applies a
+changed `--ssh-port` or `--host-key` mode, refreshes the dedicated `known_hosts`
+entry, and keeps the record of the original files. Do not delete the state
+directory before it.
 
 ### Uninstall
 
@@ -374,20 +371,16 @@ tmd750-linux uninstall
 tmd750-linux uninstall --radio-ip <radio-ip>
 ```
 
-`uninstall` removes the installed files, unit, drop-in, and wants link,
-restores `/etc/passwd` and `/etc/profile.d/ex5240-head.sh` from the backup,
-removes optional files if they were added, and stops Dropbear last with
-`systemctl --no-block stop` so the SSH session running the cleanup finishes.
-Then it restores the URL when the state names a payload; without one, the radio
-does not have to be on USB. It prints the removed paths and whether passwd was
-restored, and removes the dedicated `known_hosts` file in the state directory
-when SSH cleanup succeeds. It saves the cleanup state before restoring the URL,
-so a failed URL restore does not lose the cleanup result. On a radio that was
-already modified before the installer ran, the saved passwd is the
-already-edited file, so root's home stays `/etc/dropbear/home`; the pre-install
-`armhf.conf`, if any, is in the `/etc/dropbear.backup-*` directory on the radio.
-The private key stays on the computer. `status` and `uninstall` use the recorded
-key path and SSH port unless overridden.
+`uninstall` removes the installed files over SSH and takes the installer's edits
+out of `/etc/passwd` and `/etc/profile.d/ex5240-head.sh`. Then it restores the
+URL when the state names a payload; without one, the radio does not have to be
+on USB. When SSH does not answer within 15 seconds, it still restores the URL,
+keeps the record of the installed files, and exits 1: run it again when SSH
+works.
+
+It prints what it did and what stays: the settings that an install can change,
+the backups, the private key, and the state. Tell the user about these.
+[Recovery](recovery.md#uninstall) has the details.
 
 ### SSH login and service checks
 
@@ -412,14 +405,10 @@ systemctl start dropbear.service
 systemctl is-active dropbear.service
 ```
 
-Restore the backed-up passwd from the radio's backup directory:
-
-```sh
-ls -d /etc/dropbear.backup-*
-cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/passwd /etc/passwd
-```
-
-Then restore the URL from the laptop with `tmd750-linux restore-url`.
+If `/etc/passwd` is damaged, write it again from `original_passwd` in
+[`state.json`](recovery.md#the-original-files). Dropbear finds the key only when
+root's home there is `/etc/dropbear/home`. Then restore the URL from the laptop
+with `tmd750-linux restore-url`.
 
 ### Host-file injection
 
@@ -435,85 +424,51 @@ command loop when done.
 - Check for two panel programs: `ps -ef | grep "[e]x5240-Head_main"`.
 - Check the guard in `/etc/profile.d/ex5240-head.sh` and run
   `sh -n /etc/profile.d/ex5240-head.sh`.
-- Rerun `tmd750-linux install` with the updated binary to add the guard; it
-  leaves an existing guard alone. Reboot if two instances are already running.
-- Restore the original script from the p19 backup directory if needed.
+- Run `tmd750-linux install` again. It adds the guard, or replaces the one of an
+  earlier version. Reboot if two instances are already running. `uninstall`
+  takes the guard out.
 
-### p19 backup
+### State and backups
 
 The installer keeps `state.json` and `.d750` backups of the radio's settings in
-the state directory on the laptop (`state_dir`), and the p19 file backups under
-`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio. The state
-records the p19 backup directory path, the `.d750` backup paths, the original
-URL, the original passwd, and the added files. A `before-install-*.d750` holds
-Wi-Fi passwords: never post one. Restore a file from the radio backup:
+the state directory on the laptop (`state_dir`), and nothing on the radio. The
+state records the `.d750` backup paths, the original URL, `/etc/passwd` and
+panel profile, and the added files. A `before-install-*.d750` holds Wi-Fi
+passwords: never post one.
 
-```sh
-cp /etc/dropbear.backup-<timestamp>-<pid>-<counter>/<file> /etc/<file>
-```
-
-On the laptop, inspect the state with `tmd750-linux status` and the state
-directory printed by the installer. `uninstall` uses the state to restore
-`/etc/passwd` and remove only the files the installer added. The p19 copies
-are lost if p19 is reformatted or damaged.
+`/etc/dropbear.backup-*` on the radio is from version 0.2.0 or earlier. Do not
+restore from it: only the one from before the first install has the files
+without the installer's edits.
 
 ### e2fsck checks
 
-From a console or SSH, check the active rootfs and p19 read-only first:
+Check p19 read-only first, with `e2fsck -fn <p19-partition>`; see
+[Recovery](recovery.md#checking-p19-with-e2fsck). Run a repair only when the
+partition is not mounted.
 
-```sh
-e2fsck -fn <p19-partition>
-```
-
-Run a repair only when the radio is not mounting the partition.
-
-## Configuration examples
+## Configuration
 
 `tmd750-linux config --print-default` prints the example configuration.
-`tmd750-linux config` with no flags prints the effective configuration and the
-resolved config path, state directory and identity. Create a config with
-`tmd750-linux config --init`.
+`tmd750-linux config` with no flags prints the effective configuration, without
+the Wi-Fi password, and the resolved config path, state directory and identity.
+Create a config with `tmd750-linux config --init`.
 
-Example for a multi-homed laptop with a fixed HTTP port and a custom key:
-
-```toml
-laptop_ip = "192.168.1.10"
-http_port = 8080
-identity = "/Users/you/.ssh/tmd750-linux_ed25519"
-timeout_seconds = 180
-```
-
-Example for a radio with a fixed address and a bundle host key:
-
-```toml
-radio_ip = "192.168.1.42"
-ssh_port = 22
-host_key = "bundle"
-verify_reboot = true
-```
-
-Example for a first install without reboot verification:
-
-```toml
-verify_reboot = false
-restore_url = true
-```
-
-Example for supplying D-STAR and WLAN settings:
+Example for supplying D-STAR and WLAN settings, with the password in
+`TMD750_LINUX_WLAN_PASSWORD`:
 
 ```toml
 callsign = "N0CALL A"
 gateway_callsign = "N0CALL B"
 repeater_server = "dstargateway.org"
 wlan_ssid = "MyNetwork"
-wlan_password = "my password"
 wlan_security = "wpa2-wpa3"
 ```
 
 Use `--config <PATH>` to select a file, and `-v` to print HTTP requests
 (method, path, peer, status) and commands. CLI options override the config
 file, and the config file is validated after overrides are applied. See
-`docs/configuration.md` for every key.
+[Configuration](configuration.md) for every key and for
+[common setups](configuration.md#common-custom-setups).
 
 ## Verification
 
@@ -528,140 +483,17 @@ Expect `uid=0(root)` and the radio's kernel. `status` reports the identity,
 whether the URL matches the original, the key path, SSH reachability, the
 Dropbear service state, and the state path.
 
-Reboot verification is part of `install` unless `--no-reboot` is passed. The
-QuickBoot shutdown does not happen every time; the radio may restart on its
-own or stay off. If it stays off, wait for the microphone LEDs to turn off,
-then press the power button. The installer prints this instruction, records
-the Dropbear main PID (`systemctl show -p MainPID --value dropbear.service`)
-before reboot, and waits at least 10 minutes (600 seconds) for SSH. It
-accepts a changed Dropbear PID or an observed down and up transition. To
+Reboot verification is part of `install` unless `--no-reboot` is passed. To
 verify manually, power-cycle the radio, wait for it to associate with Wi-Fi,
 and run the `ssh` command again. If the IP changed, use `--radio-ip` or the
 router's DHCP table.
 
-## Testing commands
+## Working on the repository
 
-Default tests need no radio and no firmware:
-
-```sh
-cargo test
-cargo test --locked
-```
-
-Emulator test (needs firmware and `--features emulator`; makes the installer's
-own calls to the radio, `check`, `prepare` and `restore`, with the main unit's
-firmware; [Testing](testing.md#emulator-test) has the variables for v1.03):
-
-```sh
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-  cargo test --release --features emulator --test emulator -- --ignored
-```
-
-The kenwood `panel_update` test covers the panel Linux boot, systemd, Dropbear
-and SSH. No test drives the whole installer end to end.
-
-Systemd test (checks the p19 overlay from the embedded bundle and, with
-firmware and `debugfs`, the v1.03 root filesystem; it reads
-`TMD750_V102_RELEASE`, `TMD750_V103_ZIP`, `TMD750_V103_KEY` and
-`TMD750_V103_PREFIX_MASK`):
-
-```sh
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_V103_KEY=<hex> TMD750_V103_PREFIX_MASK=<hex> \
-  cargo test --release --test systemd -- --ignored
-```
-
-The kenwood `panel_update` test needs Linux or macOS with `bwrap`,
-`qemu-arm-static`, `mke2fs`, `debugfs`, `ssh`, `ssh-keygen`, `nsenter`,
-`pgrep`, and 8 GB temporary space.
-
-Kenwood `panel_update` test with this repository's bundle:
-
-```sh
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_DROPBEAR_BUNDLE="$PWD/bundle" \
-  cargo test --release --manifest-path kenwood/Cargo.toml -p tmd750-emu \
-    --test panel_update -- --ignored
-```
-
-With a live p19 image and its key:
-
-```sh
-TMD750_V102_RELEASE=/path/to/release.bin.gz \
-TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
-TMD750_P19_IMAGE=/path/to/p19.img \
-TMD750_SSH_KEY=/path/to/tmd750-linux_ed25519 \
-  cargo test --release --manifest-path kenwood/Cargo.toml -p tmd750-emu \
-    --test panel_update -- --ignored
-```
-
-Podman container on macOS: run the Linux-dependent tests in a Linux container
-with the firmware directory mounted and `TMPDIR` on a volume. `bwrap` needs
-`--cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE` in
-addition to the security options; without `SYS_ADMIN` it fails with
-`Creating new namespace failed: Operation not permitted`. If the podman machine
-does not share the host path, copy the repository and firmware into the
-container with `podman cp`:
-
-```sh
-podman run --rm -it \
-  --security-opt unmask=ALL --security-opt label=disable \
-  --cap-add SYS_ADMIN --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE \
-  -v "$PWD:/work" -v /path/to/firmware:/firmware:ro \
-  -e TMPDIR=/tmp -e TMD750_V102_RELEASE=/firmware/release.bin.gz \
-  -e TMD750_V103_ZIP=/firmware/TM-D750_V103.zip \
-  -e TMD750_V103_KEY=<hex> -e TMD750_V103_PREFIX_MASK=<hex> \
-  -e TMD750_DROPBEAR_BUNDLE=/work/bundle \
-  -w /work rust:1.99.1-bookworm \
-  sh -c 'apt-get update && apt-get install -y bubblewrap qemu-user-static e2fsprogs openssh-client util-linux procps && cargo test --release --test systemd -- --ignored'
-```
-
-See `docs/testing.md` for the full prerequisites and the live checklist.
-
-## Submodule, bundle, and release updates
-
-### Update the kenwood submodule pin
-
-```sh
-cd kenwood
-git fetch
-git checkout <new-commit>
-cd ..
-git add kenwood
-git commit -m "build: pin kenwood to <short-commit>"
-```
-
-Kenwood crate changes go in the `kenwood` repository, not inside the
-submodule. After a pin update, run the checks.
-
-### Update the bundle
-
-1. Replace the files under `bundle/` (layout mirrors `/etc/dropbear`).
-2. Update `bundle/manifest.json` with names, sizes, SHA-256, modes, licenses,
-   and the Dropbear version.
-3. Update `bundle/LICENSES/` for any changed third-party component.
-4. Run `cargo test` (the bundle tests verify the embedded files and hashes)
-   and the kenwood `panel_update` test with `TMD750_DROPBEAR_BUNDLE="$PWD/bundle"`.
-5. Commit the bundle, manifest, and licenses together.
+- [Testing](testing.md): the test commands, their environment variables, the
+  podman container, and the live checklist. The default tests need no radio and
+  no firmware.
+- [Contributing](../CONTRIBUTING.md): the checks, commit conventions, the
+  `kenwood` submodule pin, bundle updates, and the release process.
 
 Never add Kenwood firmware images or firmware keys to the repository.
-
-### Release process
-
-1. Ensure the checks pass on Rust 1.99.0 and 1.99.1.
-2. Update the version in `Cargo.toml` and `Cargo.lock` per SemVer and the
-   pre-1.0 policy.
-3. Update release notes and the README "Verified on" table with installer
-   results; keep independent backup checks in `docs/testing.md`.
-4. Tag `v<version>` and push the tag. The release workflow builds macOS
-   (arm64, x86_64), Linux (x86_64, aarch64), and Windows (x86_64) binaries and
-   uploads them with SHA-256 checksums to the GitHub Release. Linux binaries
-   are built on Ubuntu 22.04 (glibc 2.35) and need `libudev.so.1` at runtime.
-   Every archive includes `LICENSE`, `LICENSES/` (from `bundle/LICENSES/`),
-   and `BUNDLE-README.md`.
-5. `cargo install --git https://github.com/swiftraccoon/tmd750-linux` is the
-   fallback.
-
-See `CONTRIBUTING.md` for the commit conventions and checks.

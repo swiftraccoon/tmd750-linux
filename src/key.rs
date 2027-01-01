@@ -4,7 +4,7 @@
 //! created only when it is missing and is never overwritten. The public key is
 //! installed on the radio as an `authorized_keys` line.
 
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
@@ -68,6 +68,7 @@ pub fn load_or_generate(path: &Path) -> Result<SshKey> {
                     private_path.display()
                 )));
             }
+            #[cfg(unix)]
             ensure_private_mode(&private_path)?;
             key
         }
@@ -120,7 +121,7 @@ fn ensure_parent(path: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            let mut builder = DirBuilder::new();
+            let mut builder = fs::DirBuilder::new();
             let _ = builder.recursive(true).mode(0o700);
             builder.create(parent).map_err(|error| {
                 Error::Key(format!(
@@ -173,6 +174,7 @@ fn generate_private_key(path: &Path) -> Result<PrivateKey> {
                     path.display()
                 )));
             }
+            #[cfg(unix)]
             ensure_private_mode(path)?;
             Ok(key)
         }
@@ -263,7 +265,7 @@ fn write_public_if_missing(path: &Path, line: &str) -> Result<()> {
     }
 }
 
-/// Ensure an existing private key is not group- or world-readable on Unix.
+/// Ensure an existing private key is not group- or world-readable.
 #[cfg(unix)]
 fn ensure_private_mode(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -283,12 +285,6 @@ fn ensure_private_mode(path: &Path) -> Result<()> {
             ))
         })?;
     }
-    Ok(())
-}
-
-/// Ensure an existing private key is not group- or world-readable on Unix.
-#[cfg(not(unix))]
-fn ensure_private_mode(_path: &Path) -> Result<()> {
     Ok(())
 }
 

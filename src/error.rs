@@ -38,20 +38,6 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
-    /// TOML could not be read.
-    #[error(transparent)]
-    Toml(#[from] Box<toml::de::Error>),
-    /// TOML could not be read, with the path and action.
-    #[error("{action} {}: {source}", path.display())]
-    TomlPath {
-        /// The action that failed, for example `could not parse`.
-        action: String,
-        /// The path of the TOML file.
-        path: PathBuf,
-        /// The underlying TOML error.
-        #[source]
-        source: Box<toml::de::Error>,
-    },
     /// TOML could not be written.
     #[error(transparent)]
     TomlSerialize(#[from] toml::ser::Error),
@@ -128,6 +114,9 @@ pub enum Error {
     /// The installer state is invalid or cannot be used.
     #[error("{0}")]
     State(String),
+    /// The radio is not the one of the installer state, and was left as it is.
+    #[error("{0}")]
+    OtherRadio(String),
     /// The configuration is invalid.
     #[error("{0}")]
     Config(String),
@@ -140,16 +129,13 @@ pub enum Error {
     /// An overlay file or edit is invalid.
     #[error("{0}")]
     Overlay(String),
+    /// A signal such as Ctrl-C has ended the work, by a [`Stop`](crate::Stop).
+    #[error("stopped ({0})")]
+    Stopped(cli_console::Signal),
 }
 
 /// The result type of the crate.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
-
-impl From<toml::de::Error> for Error {
-    fn from(error: toml::de::Error) -> Self {
-        Self::Toml(Box::new(error))
-    }
-}
 
 /// Format a command failure with bounded, single-line text.
 fn command_message(command: &str, exit_code: i32, output: &str) -> String {

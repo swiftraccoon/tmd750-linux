@@ -15,6 +15,7 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
+use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;
@@ -236,6 +237,7 @@ mod emulator {
         let (mut state, changes) = bench.prepare(8000, None).await?;
         assert_eq!(bench.starts().await?, starts + 1, "prepare: one session");
         assert_eq!(state.url.original, original.as_str(), "the original URL");
+        assert_eq!(state.radio.serial_number, None, "the emulator has none");
         assert_eq!(State::load(&bench.state_file())?, state, "saved");
         let backup = changes.backup.ok_or("no backup")?;
         assert_eq!(state.backup_files, [backup.display().to_string()], "backup");
@@ -250,7 +252,8 @@ mod emulator {
 
         let starts = bench.starts().await?;
         let _changes = bench.restore(&mut state).await?;
-        assert_eq!(bench.starts().await?, starts + 1, "restore: one session");
+        // The plan has turned WLAN on, so the first session turns it off.
+        assert_eq!(bench.starts().await?, starts + 2, "restore: two sessions");
         assert_eq!(state.url.payload, None, "the payload is gone");
         assert_eq!(state.backup_files.len(), 2, "a backup of each session");
         assert_eq!(State::load(&bench.state_file())?, state, "saved");

@@ -11,7 +11,8 @@ use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{Error, Result};
 use crate::url::{URL_FIELD_LEN, has_web_scheme};
@@ -100,12 +101,20 @@ pub struct Config {
     /// radio's usable network.
     pub wlan_ssid: Option<String>,
     /// WLAN password written to the radio's access point list.
+    #[serde(deserialize_with = "wlan_password")]
     pub wlan_password: Option<String>,
     /// WLAN security mode written to the radio's access point list. `None`
     /// uses the radio's value or the installer default.
     pub wlan_security: Option<WlanSecurity>,
     /// Print HTTP requests and commands.
     pub verbose: bool,
+}
+
+/// Read the WLAN password. The error for another type does not show the value, as
+/// that of any other field does.
+fn wlan_password<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let password = Option::deserialize(deserializer);
+    password.map_err(|_shows_the_value| D::Error::custom("expected text in quotes"))
 }
 
 impl Default for Config {
@@ -267,7 +276,9 @@ pub struct ResolvedConfig {
     pub repeater_server: Option<String>,
     /// WLAN SSID written to the radio's access point list.
     pub wlan_ssid: Option<String>,
-    /// WLAN password written to the radio's access point list.
+    /// WLAN password written to the radio's access point list. It is not
+    /// serialized.
+    #[serde(skip)]
     pub wlan_password: Option<String>,
     /// WLAN security mode written to the radio's access point list.
     pub wlan_security: Option<WlanSecurity>,
@@ -351,7 +362,8 @@ impl Config {
 # radio's usable network.
 # wlan_ssid = \"my-network\"
 
-# WLAN password written to the radio's access point list.
+# WLAN password written to the radio's access point list. The environment
+# variable TMD750_LINUX_WLAN_PASSWORD keeps it out of this file.
 # wlan_password = \"my-password\"
 
 # WLAN security mode: \"wpa2\", \"wpa2-wpa3\", \"wpa3\", or \"open\".
@@ -369,10 +381,10 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::IoPath`] when the file cannot be read,
-    /// [`Error::TomlPath`] when it is not valid TOML or has an unknown field,
-    /// and [`Error::Config`] when an explicit file is missing. Value ranges
-    /// are checked by [`Config::resolve`] after overrides are applied.
+    /// Returns [`Error::IoPath`] when the file cannot be read, and
+    /// [`Error::Config`] when it is not valid TOML, has an unknown field, or is
+    /// missing and explicit. Value ranges are checked by [`Config::resolve`]
+    /// after overrides are applied.
     pub fn load(path: Option<&Path>) -> Result<LoadedConfig> {
         path.map_or_else(
             || load_path(&default_config_path(), false),
@@ -559,13 +571,18 @@ impl Config {
 
 impl ResolvedConfig {
     /// Serialize the resolved configuration as pretty TOML. Unset optional
-    /// fields are omitted; `config_path` is not included.
+    /// fields are omitted; `config_path` is not included. A comment stands for
+    /// `wlan_password`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::TomlSerialize`] when the value cannot be serialized.
     pub fn to_toml(&self) -> Result<String> {
-        Ok(toml::to_string_pretty(self)?)
+        let mut text = toml::to_string_pretty(self)?;
+        if self.wlan_password.is_some() {
+            text.push_str("# wlan_password is set, but not shown\n");
+        }
+        Ok(text)
     }
 }
 
@@ -597,21 +614,23 @@ fn load_path(path: &Path, explicit: bool) -> Result<LoadedConfig> {
             });
         }
     };
-    let value: toml::Value = toml::from_str(&text).map_err(|source| Error::TomlPath {
-        action: "could not parse configuration file".to_owned(),
-        path: path.to_path_buf(),
-        source: Box::new(source),
-    })?;
+    let refused = |problem: &str| {
+        let path = path.display();
+        Error::Config(format!(
+            "could not parse configuration file {path}: {problem}"
+        ))
+    };
+    let value: toml::Value =
+        toml::from_str(&text).map_err(|error| refused(&syntax_problem(&text, &error)))?;
     let (identity_set, ssh_port_set) = value.as_table().map_or((false, false), |table| {
         (
             table.contains_key("identity"),
             table.contains_key("ssh_port"),
         )
     });
-    let config: Config = value.try_into().map_err(|source| Error::TomlPath {
-        action: "could not parse configuration file".to_owned(),
-        path: path.to_path_buf(),
-        source: Box::new(source),
+    let config = value.try_into().map_err(|error: toml::de::Error| {
+        // The name of the field is on a line of its own.
+        refused(&error.to_string().trim_end().replace('\n', " "))
     })?;
     Ok(LoadedConfig {
         config,
@@ -620,6 +639,18 @@ fn load_path(path: &Path, explicit: bool) -> Result<LoadedConfig> {
         identity_set,
         ssh_port_set,
     })
+}
+
+/// What is wrong in `text`, and where. The line itself can have the WLAN password,
+/// so it is not shown, as the text of `error` does.
+fn syntax_problem(text: &str, error: &toml::de::Error) -> String {
+    let start = error.span().map_or(0, |span| span.start);
+    let before = text.get(..start).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let in_line = before.chars().rev().take_while(|sign| *sign != '\n');
+    let column = in_line.count() + 1;
+    let problem = error.message().replace('\n', ", ");
+    format!("line {line}, column {column}: {problem}")
 }
 
 /// The default configuration file path for the current platform.
@@ -854,8 +885,8 @@ mod tests {
         std::fs::write(&path, "ssh_prot = 2222\n").unwrap();
         let error = Config::load(Some(&path)).unwrap_err();
         assert!(
-            matches!(&error, Error::TomlPath { .. }),
-            "unknown field is a TOML error: {error}"
+            matches!(&error, Error::Config(text) if text.contains("`ssh_prot`")),
+            "the unknown field is named: {error}"
         );
         assert!(
             error.to_string().contains("config.toml"),
@@ -1348,6 +1379,21 @@ mod tests {
         );
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.ssh_port, 22, "resolved TOML parses as Config");
+        assert!(!text.contains("wlan_password"), "no password is set");
+    }
+
+    #[test]
+    fn resolved_to_toml_does_not_show_the_password() {
+        let config = Config {
+            wlan_password: Some("secret".to_owned()),
+            ..Config::default()
+        };
+        let resolved = config.resolve(PathBuf::from("/tmp/config.toml")).unwrap();
+        let text = resolved.to_toml().unwrap();
+        assert!(!text.contains("secret"), "the password: {text}");
+        assert!(text.contains("# wlan_password is set"), "a note: {text}");
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.wlan_password, None, "it is a comment");
     }
 
     #[test]

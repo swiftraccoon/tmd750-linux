@@ -26,7 +26,9 @@ not be at the radio.
 - Rust 1.99 or newer only if you build the tool from source.
 
 You do not need internet access on the radio. By default the radio talks only
-to your computer over your local network.
+to your computer over your local network. With firmware 1.02, an install
+probably empties the radio's reflector lists until it downloads them from the
+internet again; this was not tried.
 
 ## Back up your settings
 
@@ -49,14 +51,14 @@ Choose one of these methods.
 [releases page](https://github.com/swiftraccoon/tmd750-linux/releases),
 download the archive for your system, unpack it and put `tmd750-linux` (or
 `tmd750-linux.exe` on Windows) somewhere on your `PATH`. The Linux archives
-are built on Ubuntu 22.04 and need glibc 2.35 or newer and `libudev.so.1`
-(package `libudev1` on Debian and Ubuntu). The archive contains `LICENSE`,
-`LICENSES/` for the bundled Dropbear components, and `BUNDLE-README.md`.
+are built on Ubuntu 22.04 and need glibc 2.35 or newer. The archive contains
+`LICENSE`, `LICENSES/` for the bundled Dropbear components, and
+`BUNDLE-README.md`.
 
 **Install with Cargo.** If you have Rust 1.99 or newer:
 
 ```sh
-cargo install --git https://github.com/swiftraccoon/tmd750-linux
+cargo install --locked --git https://github.com/swiftraccoon/tmd750-linux tmd750-linux
 ```
 
 **Build from source.**
@@ -79,11 +81,8 @@ tmd750-linux --help
 ## Step 2: Wi-Fi on the radio (Menu 710 and Menu 711)
 
 The radio needs a network in Menu 711 that it joins by itself. Set it up at the
-radio, or give its name and password to the installer:
-
-```sh
-tmd750-linux install --wlan-ssid MyNetwork --wlan-password "my password"
-```
+radio, or give its name and password to the installer in
+[step 5](#step-5-run-the-installer).
 
 Then turn WLAN (Menu 710) off when it is on; the installer turns it on. With
 WLAN on, the radio sometimes stops answering while its memory is read. Nothing
@@ -114,6 +113,21 @@ there.
 tmd750-linux install
 ```
 
+When Menu 711 has no network that the radio joins by itself, name one. In Bash
+and Zsh, `read` takes its password without showing it:
+
+```sh
+IFS= read -rs TMD750_LINUX_WLAN_PASSWORD
+export TMD750_LINUX_WLAN_PASSWORD
+tmd750-linux install --wlan-ssid MyNetwork
+unset TMD750_LINUX_WLAN_PASSWORD
+```
+
+In PowerShell, use `$env:TMD750_LINUX_WLAN_PASSWORD = Read-Host` before the
+install and `Remove-Item Env:TMD750_LINUX_WLAN_PASSWORD` after it. The option
+`--wlan-password` takes the password too, but then the history of the shell
+keeps it, and other users of the computer can see it in the list of processes.
+
 If your computer has more than one network interface (for example Wi-Fi plus
 Ethernet, or a VPN), choose the address the radio can reach:
 
@@ -126,14 +140,14 @@ and commands exchanged with the radio. An explicit `--radio-ip` is tried as an
 SSH candidate, and for `status` and `uninstall` it takes precedence over the
 address recorded in the state file.
 
-To preview the install without writing to the radio:
+To preview the install:
 
 ```sh
 tmd750-linux install --check
 ```
 
 It prints the planned changes and what blocks the install, and exits 0 only when
-nothing does. The radio starts again.
+nothing does. It makes none of the changes, but the radio starts again.
 
 ### What happens during the install
 
@@ -145,18 +159,19 @@ nothing does. The radio starts again.
    Otherwise it saves a backup and the original reflector hosts URL on your
    computer. Then it writes the settings and, in place of the original URL, a
    short one that points at your computer. The radio stops receiving for about
-   half a minute and starts again.
+   half a minute and starts again. When WLAN is on, the installer turns it off
+   for this, and the radio starts again once more before.
 3. **Wait for the radio.** After the restart, the radio's panel program
    downloads the XLX hosts file from your computer; `ircddbgatewayd` also uses
    the same URL field. The installer records the radio's IP address from that
-   request.
+   request. If none comes within 120 seconds (`--timeout`), it lists
+   [what to check](troubleshooting.md#the-radio-did-not-contact-the-laptop).
 4. **Open the root command channel.** The temporary URL also downloads a small
    script that fetches commands from your computer, runs them as root and
    posts the output back. The installer uses this channel for the remaining
    steps.
 5. **Install on p19.** The installer checks that `/etc` is on the persistent
-   p19 overlay, backs up existing files under
-   `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio, downloads
+   p19 overlay, saves the two files that it edits on your computer, downloads
    the Dropbear bundle and its libraries into `/etc/dropbear`, installs your
    public key, edits root's home in `/etc/passwd`, writes the systemd unit and
    the WLAN drop-in, and restarts Dropbear. With the default
@@ -168,42 +183,39 @@ nothing does. The radio starts again.
    from your computer with your private key, checks that the session is root,
    and records and prints the host key fingerprint.
 7. **Restore the URL.** It writes the original reflector hosts URL back. The
-   radio stops receiving for about half a minute and starts again.
-8. **Verify after reboot.** It waits at least 600 seconds (10 minutes) for
-   SSH, records the Dropbear main PID, reboots the radio over SSH, and waits
-   at least 600 seconds (10 minutes) for SSH to come back on the verified
-   target, the last IP, the ARP table, `--radio-ip` or mDNS. The QuickBoot
-   shutdown can stay in progress for several minutes; the radio may stay off,
-   so press the power button after the microphone LEDs turn off. The installer
-   prints this instruction. It accepts a changed Dropbear PID or an observed
-   down and up transition; QuickBoot resume preserves the kernel boot ID and
-   uptime but resets PIDs, so the PID is the restart marker. With `--no-reboot`
-   it skips this step and prints the SSH command. After a verified reboot it
-   logs in again with `id; uname -a`, checks for root, and uses the verified
-   address in the summary and SSH command.
+   radio stops receiving for about half a minute and starts again. If that
+   fails, SSH works all the same: the installer skips the reboot, prints the
+   `ssh` command and how to put the URL back, and exits with 1.
+8. **Verify after reboot.** It waits for SSH, notes which run of Dropbear
+   answers, reboots the radio over SSH, and waits until another run answers. It
+   looks for the radio at its last address, in the ARP table, at `--radio-ip`
+   and by its mDNS name, for at least 10 minutes each time. The QuickBoot
+   shutdown can take several minutes and the radio may stay off; then press the
+   power button after the microphone LEDs turn off.
 9. **Print the result.** It prints your key path, the radio's IP address, the
-   exact `ssh` command, the host key fingerprint, the verification result and
-   the backup location.
+   exact `ssh` command, the host key fingerprint, whether the URL is restored
+   and the reboot verified, and the backup location. It exits with 1 when one of
+   these two is still open.
 
-The radio starts again three times: after the settings and the temporary URL are
-written, after the original URL is restored, and for the final reboot
-verification. `--keep-url` and `--no-reboot` each save one of them.
-The first two restarts are quick. The final reboot waits through the QuickBoot
-shutdown, which can stay in progress for several minutes; the radio may stay
-off, so press the power button after the microphone LEDs turn off. The
-installer prints when it is waiting and waits at least 10 minutes (600 seconds)
-for SSH. If you will not be at the radio, use `--no-reboot`, power-cycle it
-yourself later after the microphone LEDs turn off, and run
+The radio starts again five times: twice for the settings and the temporary URL,
+twice to restore the original URL, and for the final reboot verification. The
+first of each two turns WLAN off for the work that follows, and is left out when
+WLAN is off already. `--keep-url` saves two of them and `--no-reboot` one. All
+but the last restart are quick. If you will not be at the radio for the last
+one, use `--no-reboot`, turn the radio off and on later, and run
 `tmd750-linux status`.
 
-If a step fails after the temporary URL is written, the installer tries to
-restore the original URL, keeps the state and backups, and prints what to do
-next. You can rerun `tmd750-linux install` safely; it reuses your key,
-restarts Dropbear, applies a changed `--ssh-port` or `--host-key` mode,
-refreshes the dedicated `known_hosts` entry, and updates the installed files.
-The state records the key path and SSH port, so `status` and `uninstall` use
-them unless you override them with flags, environment variables or the
-configuration file.
+If a step before the first SSH login fails, or you press Ctrl-C, the installer
+puts the original URL back, keeps the state and the backups, and ends. When the
+URL cannot be put back, it prints
+[what is left to do](recovery.md#restore-the-reflector-hosts-url). A second
+Ctrl-C ends the program at once.
+
+You can run `tmd750-linux install` again. It reuses your key, keeps its record
+of the original URL and files, updates the installed files, and restarts
+Dropbear, so a changed `--ssh-port` or `--host-key` takes effect. The state
+records the key path and SSH port, so `status` and `uninstall` use them unless
+you override them with flags, environment variables or the configuration file.
 
 ## Step 6: Log in over SSH
 
@@ -231,14 +243,8 @@ if missing and never overwritten. To use a different key, pass
 
 ## Step 7: Verify after a reboot
 
-The installer already reboots the radio and verifies SSH by default. The
-radio's QuickBoot shutdown can stay in progress for several minutes. Sometimes
-the radio restarts on its own and SSH comes back; sometimes it stays off, so
-if it does not restart, press the power button after the microphone LEDs turn
-off. The installer prints when it is waiting
-and waits at least 10 minutes (600 seconds) for SSH. If you will not be at the
-radio, use `--no-reboot`, power-cycle it yourself later, and run
-`tmd750-linux status`.
+The installer already reboots the radio and verifies SSH by default. This step
+is for a restart of your own, for example after `--no-reboot`.
 
 The display unit screen powers off with no LEDs, but if the microphone is
 plugged in, its LEDs stay lit and light the keys. Only when the microphone
@@ -253,35 +259,32 @@ You can also check the install from your computer:
 tmd750-linux status
 ```
 
-`status` finds the radio on USB, says whether the original reflector hosts URL
-is back, checks your key, tries SSH, and reports the Dropbear service state. It
-exits 0 only when the radio is found and SSH succeeds. If the radio's IP address
-changed, pass `--radio-ip` or see
+`status` checks your key, tries SSH for up to 15 seconds, reports the Dropbear
+service state, finds the radio on USB, and says whether the original reflector
+hosts URL is back. It exits 0 only when the radio is found and SSH succeeds. If
+it does not find the radio's IP address, pass `--radio-ip` or see
 [Troubleshooting](troubleshooting.md#the-radio-ip-address-changed).
-
-To skip the automatic reboot verification during install, use `--no-reboot`
-and power-cycle the radio yourself after the microphone LEDs turn off.
 
 ## Step 8: Uninstall
 
-To remove SSH access and restore the radio's files:
+To remove SSH access, with the radio on and in your network:
 
 ```sh
 tmd750-linux uninstall
 ```
 
-The uninstaller removes the installed files, unit, drop-in and wants link,
-restores `/etc/passwd` from the backup, removes files it added, and stops
-Dropbear last so the SSH session running the cleanup is not killed early. Then
-it restores the original URL over USB, unless that is done already. It prints
-the removed paths and whether passwd was restored. It removes the dedicated
-`known_hosts` file in the state directory when SSH cleanup succeeds, so the next
-install accepts the radio's host key. It saves the cleanup state before
-restoring the URL, so a failed URL restore does not lose the cleanup result.
-Your private key stays on your computer. On a radio that was already modified
-before the installer ran, the saved `/etc/passwd` is the already-edited file,
-so root's home stays `/etc/dropbear/home`; the pre-install `armhf.conf`, if
-any, is in the `/etc/dropbear.backup-*` directory on the radio.
+Copy what you have put into root's home to your computer first. It stays on the
+radio, but only the serial console reaches it then.
+
+The uninstaller removes Dropbear, your public key and the other installed files,
+and takes its edits out of `/etc/passwd` and the panel profile. Then it restores
+the original URL over USB, unless that is done already. When it cannot log in,
+it still restores the URL, keeps its record of the installed files and exits
+with 1; run it again once SSH works.
+
+It prints what it removed and what stays: the settings that the installer
+[changed](configuration.md#radio-settings), the backups, your private key and
+the state. [Recovery](recovery.md#uninstall) has the details.
 
 If the URL was not restored (for example after an interrupted install), run:
 

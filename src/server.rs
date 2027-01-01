@@ -25,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::overlay;
 use crate::shell::{self, CommandResult};
 use crate::ssh::{deadline_after, format_duration};
+use crate::stop::{LOOK, Stop};
 
 /// Minimal valid XLX host file served at `/x`.
 const X_RESPONSE: &str = "XLX001,127.0.0.1\n";
@@ -69,6 +70,15 @@ struct Inner {
     shutdown: bool,
 }
 
+impl Inner {
+    /// Makes room for the next command.
+    fn clear_command(&mut self) {
+        self.pending_command = None;
+        self.command_active = false;
+        self.command_dispatched = false;
+    }
+}
+
 /// Locks a mutex, recovering the guard if a previous holder panicked.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -82,6 +92,7 @@ pub struct RadioServer {
     server: Mutex<Option<Arc<Server>>>,
     shared: Arc<Shared>,
     port: u16,
+    stop: Stop,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
     request_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -184,9 +195,18 @@ impl RadioServer {
             server: Mutex::new(Some(server)),
             shared,
             port,
+            stop: Stop::default(),
             accept_thread: Mutex::new(Some(accept_thread)),
             request_threads,
         })
+    }
+
+    /// Makes [`Self::wait_for_radio`] and [`Self::send_command`] end when `stop`
+    /// is asked for.
+    #[must_use = "the server stops when dropped"]
+    pub fn with_stop(mut self, stop: Stop) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Returns the bound TCP port.
@@ -230,7 +250,8 @@ impl RadioServer {
     /// # Errors
     ///
     /// Returns [`Error::Server`] on timeout or when the server shuts down
-    /// before the radio contacts it.
+    /// before the radio contacts it, and [`Error::Stopped`] when the [`Stop`] of
+    /// [`Self::with_stop`] is asked for.
     #[must_use = "the radio address is the result"]
     pub fn wait_for_radio(&self, timeout: Duration) -> Result<Ipv4Addr> {
         let deadline = deadline_after(timeout);
@@ -244,22 +265,27 @@ impl RadioServer {
                     "HTTP server shut down while waiting for the radio".to_owned(),
                 ));
             }
-            let now = Instant::now();
-            let Some(remaining) = deadline.map_or(Some(Duration::from_secs(1)), |deadline| {
-                deadline.checked_duration_since(now)
-            }) else {
-                return Err(timeout_error("waiting for the radio", timeout));
-            };
-            if remaining.is_zero() {
+            self.stop.check()?;
+            if is_over(deadline) {
                 return Err(timeout_error("waiting for the radio", timeout));
             }
-            let (guard, _timeout) = self
-                .shared
-                .condvar
-                .wait_timeout(inner, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            inner = guard;
+            inner = self.wait_for_news(inner, deadline);
         }
+    }
+
+    /// Waits until a request changes the channel state, but not past `deadline`
+    /// and not much longer than a stop.
+    fn wait_for_news<'a>(
+        &self,
+        inner: MutexGuard<'a, Inner>,
+        deadline: Option<Instant>,
+    ) -> MutexGuard<'a, Inner> {
+        let left = deadline.map_or(LOOK, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let waited = self.shared.condvar.wait_timeout(inner, left.min(LOOK));
+        let (inner, _timeout) = waited.unwrap_or_else(PoisonError::into_inner);
+        inner
     }
 
     /// Sends one command to the radio and waits for its output.
@@ -273,7 +299,8 @@ impl RadioServer {
     /// Returns [`Error::Server`] when the command loop already quit, when a
     /// command is already in flight, when the command is empty or reserved,
     /// when the server shuts down, or when the timeout expires before `/out`
-    /// arrives.
+    /// arrives. Returns [`Error::Stopped`] when the [`Stop`] of
+    /// [`Self::with_stop`] is asked for; the radio finishes a command that it has.
     #[must_use = "the command result is the result"]
     pub fn send_command(&self, command: &str, timeout: Duration) -> Result<CommandResult> {
         if command.is_empty() {
@@ -284,6 +311,7 @@ impl RadioServer {
                 "the command __quit__ is reserved for ending the command loop".to_owned(),
             ));
         }
+        self.stop.check()?;
         let deadline = deadline_after(timeout);
         let mut inner = lock(&self.shared.inner);
         if inner.quit {
@@ -299,47 +327,27 @@ impl RadioServer {
         self.shared.condvar.notify_all();
         loop {
             if let Some(result) = inner.result.take() {
-                inner.command_active = false;
-                inner.command_dispatched = false;
+                inner.clear_command();
                 return Ok(result);
             }
-            if inner.quit {
-                inner.pending_command = None;
-                inner.command_active = false;
-                inner.command_dispatched = false;
-                return Err(Error::Server(
+            let ended = if inner.quit {
+                Err(Error::Server(
                     "command loop quit while waiting for output".to_owned(),
-                ));
-            }
-            if inner.shutdown {
-                inner.pending_command = None;
-                inner.command_active = false;
-                inner.command_dispatched = false;
-                return Err(Error::Server(
+                ))
+            } else if inner.shutdown {
+                Err(Error::Server(
                     "HTTP server shut down while waiting for command output".to_owned(),
-                ));
-            }
-            let now = Instant::now();
-            let Some(remaining) = deadline.map_or(Some(Duration::from_secs(1)), |deadline| {
-                deadline.checked_duration_since(now)
-            }) else {
-                inner.pending_command = None;
-                inner.command_active = false;
-                inner.command_dispatched = false;
-                return Err(timeout_error("waiting for command output", timeout));
+                ))
+            } else if is_over(deadline) {
+                Err(timeout_error("waiting for command output", timeout))
+            } else {
+                self.stop.check()
             };
-            if remaining.is_zero() {
-                inner.pending_command = None;
-                inner.command_active = false;
-                inner.command_dispatched = false;
-                return Err(timeout_error("waiting for command output", timeout));
+            if let Err(error) = ended {
+                inner.clear_command();
+                return Err(error);
             }
-            let (guard, _timeout) = self
-                .shared
-                .condvar
-                .wait_timeout(inner, remaining)
-                .unwrap_or_else(PoisonError::into_inner);
-            inner = guard;
+            inner = self.wait_for_news(inner, deadline);
         }
     }
 
@@ -347,9 +355,7 @@ impl RadioServer {
     pub fn quit(&self) {
         let mut inner = lock(&self.shared.inner);
         inner.quit = true;
-        inner.pending_command = None;
-        inner.command_active = false;
-        inner.command_dispatched = false;
+        inner.clear_command();
         drop(inner);
         self.shared.condvar.notify_all();
     }
@@ -404,6 +410,11 @@ fn join_until(handle: JoinHandle<()>, deadline: Instant) {
     if handle.is_finished() {
         drop(handle.join());
     }
+}
+
+/// Whether `deadline` has passed. `None` is one that never does.
+fn is_over(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 /// Builds the timeout error for a wait operation.
@@ -655,6 +666,7 @@ mod tests {
     use std::net::TcpStream;
 
     use super::*;
+    use crate::stop::tests::assert_stops;
 
     const TEST_PUBLIC_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey test@example";
 
@@ -1123,6 +1135,25 @@ mod tests {
             result.output, "next output",
             "the late output did not complete the next command"
         );
+    }
+
+    #[test]
+    fn a_stop_ends_the_waits_for_the_radio() {
+        const LONG: Duration = Duration::from_secs(60);
+
+        assert_stops(|stop| start_test_server().with_stop(stop).wait_for_radio(LONG));
+        assert_stops(|stop| {
+            let server = start_test_server().with_stop(stop);
+            server.send_command("sleep 60", LONG)
+        });
+        assert_stops(|stop| {
+            let server = start_test_server().with_stop(stop.clone());
+            let _stopped = stop.sleep(LONG).unwrap_err();
+            let started = Instant::now();
+            let result = server.send_command("id", LONG);
+            assert!(started.elapsed() < LOOK, "no command begins after a stop");
+            result
+        });
     }
 
     #[test]

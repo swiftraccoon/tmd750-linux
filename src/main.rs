@@ -1,11 +1,14 @@
 //! The `tmd750-linux` command.
 //!
-//! Parses the command line, builds a single-threaded tokio runtime with the
-//! I/O and time drivers and runs [`tmd750_linux::cli::run`]. The exit code is
-//! 0 for success, 1 for a failure and 2 for a wrong command line.
+//! Parses the command line, takes over the signals that end a program, builds a
+//! single-threaded tokio runtime with the I/O and time drivers and runs
+//! [`tmd750_linux::cli::run`]. The exit code is 0 for success, 1 for a failure
+//! or an install with something left to do, 2 for a wrong command line, and 128
+//! plus the number of the signal after one.
 
 use clap::Parser as _;
 use cli_console::{Exit, aeprintln, finish};
+use tmd750_linux::Stop;
 use tmd750_linux::cli::{Cli, run};
 
 // These packages do their work in the library. Naming them here satisfies the
@@ -24,6 +27,8 @@ use toml as _;
 
 // The dev-dependencies are used by integration tests; the binary's own unit
 // test target sees them too and must name them.
+#[cfg(test)]
+use kenwood_transport as _;
 #[cfg(test)]
 use tempfile as _;
 #[cfg(test)]
@@ -48,6 +53,13 @@ fn main() -> Exit {
             };
         }
     };
+    let stop = match Stop::on_signals() {
+        Ok(stop) => stop,
+        Err(error) => {
+            aeprintln!("Error: could not listen for signals: {error}");
+            return Exit::Failure;
+        }
+    };
     let runtime = match build_runtime() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -55,8 +67,11 @@ fn main() -> Exit {
             return Exit::Failure;
         }
     };
-    let result = runtime.block_on(run(cli));
-    finish(result)
+    let exit = finish(runtime.block_on(run(cli, &stop)));
+    if let Some(text) = stop.left_to_do() {
+        aeprintln!("{text}");
+    }
+    exit
 }
 
 /// Build the single-threaded runtime used by the command.

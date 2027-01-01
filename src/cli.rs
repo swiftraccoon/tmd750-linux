@@ -4,22 +4,21 @@
 //! configuration, applies the command-line overrides and runs the selected
 //! command: `install`, `status`, `uninstall`, `restore-url` or `config`.
 
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write as _};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use cli_console::{Exit, aprintln};
-// The runtime is built in `main.rs`; the library names the dependency for the
-// unused-crate-dependencies lint on Rust 1.99.
-use tokio as _;
+use cli_console::{Exit, aeprintln, aprintln};
 
 use crate::config::{
     Config, ConfigOverrides, HostKeyMode, ResolvedConfig, WlanSecurity, default_config_path,
 };
 use crate::error::{Error, Result};
-use crate::install;
+use crate::install::{self, InstallReport};
+use crate::state;
+use crate::stop::Stop;
 
 /// The command line of `tmd750-linux`.
 #[derive(Debug, Parser)]
@@ -31,7 +30,9 @@ use crate::install;
 The install command finds the radio on USB, installs Dropbear and an SSH key on the \
 persistent p19 overlay, restores the reflector hosts URL, and verifies SSH \
 access before and after a reboot. The exit code is 0 for success, 1 for a \
-failure and 2 for a wrong command line."
+failure and 2 for a wrong command line. An install that works also exits with 1 \
+while the original URL is not back or the reboot is not verified. After Ctrl-C it \
+is 130, after SIGTERM 143 and after SIGHUP 129."
 )]
 pub struct Cli {
     /// Path to the configuration file.
@@ -117,7 +118,7 @@ struct InstallArgs {
     /// WLAN security mode written to the radio's access point list.
     #[arg(long, value_enum, ignore_case = true, value_name = "MODE")]
     wlan_security: Option<WlanSecurityArg>,
-    /// Print the planned settings changes and blockers without writing.
+    /// Print the planned settings changes and blockers, and make none of them.
     #[arg(long)]
     check: bool,
 }
@@ -343,13 +344,24 @@ impl EnvScope {
     }
 }
 
-/// Run the command selected on the command line.
+/// Run the command selected on the command line, until `stop` ends it.
 ///
 /// # Errors
 ///
 /// Returns an error when the configuration cannot be loaded or resolved, when
 /// a command fails, or when the output cannot be written.
-pub async fn run(cli: Cli) -> Result<Exit> {
+pub async fn run(cli: Cli, stop: &Stop) -> Result<Exit> {
+    match run_command(cli, stop).await {
+        Err(Error::Stopped(signal)) => {
+            aeprintln!("Stopped ({signal})");
+            Ok(Exit::Signal(signal))
+        }
+        result => result,
+    }
+}
+
+/// Run the command selected on the command line.
+async fn run_command(cli: Cli, stop: &Stop) -> Result<Exit> {
     let Cli {
         config,
         verbose,
@@ -360,7 +372,7 @@ pub async fn run(cli: Cli) -> Result<Exit> {
         Action::Install(args) => {
             let resolved = resolve(config.as_deref(), args.overrides(verbose), EnvScope::All)?;
             if args.check {
-                let plan = install::check(&resolved).await?;
+                let plan = install::check(&resolved, stop).await?;
                 if plan.is_ready() {
                     aprintln!("Ready to install.");
                     Ok(Exit::Success)
@@ -368,22 +380,18 @@ pub async fn run(cli: Cli) -> Result<Exit> {
                     Ok(Exit::Failure)
                 }
             } else {
-                let report = install(&resolved).await?;
-                if resolved.verify_reboot && !report.verified_reboot {
-                    Ok(Exit::Failure)
-                } else {
-                    Ok(Exit::Success)
-                }
+                let report = install::install(&resolved, stop).await?;
+                Ok(install_exit_code(&resolved, &report))
             }
         }
         Action::Status(args) => {
             let resolved = resolve(config.as_deref(), args.overrides(verbose), EnvScope::Status)?;
-            let report = install::status(&resolved).await?;
+            let report = install::status(&resolved, stop).await?;
             Ok(status_exit_code(report.radio.is_some(), report.ssh_ok))
         }
         Action::Uninstall(args) => {
             let resolved = resolve(config.as_deref(), args.overrides(verbose), EnvScope::Status)?;
-            let _report = install::uninstall(&resolved).await?;
+            let _report = install::uninstall(&resolved, stop).await?;
             Ok(Exit::Success)
         }
         Action::RestoreUrl(args) => {
@@ -392,9 +400,21 @@ pub async fn run(cli: Cli) -> Result<Exit> {
                 args.overrides(verbose),
                 EnvScope::RestoreUrl,
             )?;
-            let _report = install::restore_url(&resolved).await?;
+            let _report = install::restore_url(&resolved, stop).await?;
             Ok(Exit::Success)
         }
+    }
+}
+
+/// The exit code of an `install` after which SSH works: success only when nothing
+/// that the user wanted is left to do.
+const fn install_exit_code(config: &ResolvedConfig, report: &InstallReport) -> Exit {
+    let is_url_left = config.restore_url && !report.url_restored;
+    let is_reboot_left = config.verify_reboot && !report.verified_reboot;
+    if is_url_left || is_reboot_left {
+        Exit::Failure
+    } else {
+        Exit::Success
     }
 }
 
@@ -688,14 +708,17 @@ fn run_config(path: Option<PathBuf>, verbose: bool, args: &ConfigArgs) -> Result
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|error| Error::IoPath {
-                action: "could not create configuration directory".to_owned(),
-                path: parent.to_path_buf(),
-                source: error,
-            })?;
+            state::ensure_dir(parent)?;
         }
         let mut options = OpenOptions::new();
         let _ = options.write(true).create_new(true);
+        // The file can get a password.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            let _ = options.mode(0o600);
+        }
         match options.open(&target) {
             Ok(mut file) => {
                 file.write_all(Config::EXAMPLE_TOML.as_bytes())
@@ -738,6 +761,8 @@ fn run_config(path: Option<PathBuf>, verbose: bool, args: &ConfigArgs) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     /// Parse a command line, expecting success.
@@ -1349,6 +1374,38 @@ mod tests {
         );
         assert_eq!(merged.ssh_port, Some(2200), "environment SSH port kept");
         assert_eq!(merged.verbose, Some(true), "environment verbose kept");
+    }
+
+    #[test]
+    fn install_exit_code_tells_when_something_is_left_to_do() {
+        let mut config = Config::default()
+            .resolve(PathBuf::from("config.toml"))
+            .unwrap();
+        let mut report = InstallReport {
+            key_path: PathBuf::from("/tmp/key"),
+            public_key_path: PathBuf::from("/tmp/key.pub"),
+            radio_ip: None,
+            ssh_command: String::new(),
+            url_restored: true,
+            verified_reboot: true,
+            state_path: PathBuf::from("/tmp/state.json"),
+            backup_files: Vec::new(),
+            host_key_fingerprint: None,
+        };
+        let code = install_exit_code(&config, &report);
+        assert_eq!(code, Exit::Success, "all is done");
+        report.verified_reboot = false;
+        let code = install_exit_code(&config, &report);
+        assert_eq!(code, Exit::Failure, "the reboot is not verified");
+        config.verify_reboot = false;
+        let code = install_exit_code(&config, &report);
+        assert_eq!(code, Exit::Success, "with --no-reboot");
+        report.url_restored = false;
+        let code = install_exit_code(&config, &report);
+        assert_eq!(code, Exit::Failure, "the radio holds the temporary URL");
+        config.restore_url = false;
+        let code = install_exit_code(&config, &report);
+        assert_eq!(code, Exit::Success, "with --keep-url");
     }
 
     #[test]

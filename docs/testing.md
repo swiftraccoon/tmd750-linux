@@ -16,6 +16,8 @@ and untested behavior.
 | Kenwood `panel_update` v1.03 systemd, Dropbear and SSH boot | 1.03 | Pass (75.00 s, podman) |
 | Live `tmd750-linux install`, `status`, `uninstall` cleanup, `restore-url` | 1.03 | Install, status, and `restore-url` passed; uninstall cleanup passed; uninstall URL restore hit an MCP timeout while the radio was restarting (the URL was already original) |
 | Live `tmd750-linux install` and `status`, version 0.2.0 | 1.03 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored |
+| Live `tmd750-linux install --check`, `install`, `status`, over an install of version 0.2.0, with a build that still made a backup on p19 | 1.03 | All exited 0, and SSH was verified after the reboot. One panel program runs, Dropbear is active, and the original URL is back. The radio's settings and channels are as before. |
+| Live `tmd750-linux uninstall`, `install` after it, `install` ended by Ctrl-C while the radio held the temporary URL, `restore-url`, `install` over an existing install, and `status` after each | 1.03 | `uninstall` exited 0 and gave `/etc/passwd` and the panel profile the contents of the firmware; `status` exited 1 after it. The complete installs exited 0 and verified SSH after the reboot, in 198 and 182 seconds. Ctrl-C ended with exit code 130 and the original URL back. One panel program runs. The radio's memory is as before, except that the frequency of band B moved by one tuning step during one install. |
 
 The `panel_update` run used this repository's `bundle/` and a synthetic p19
 overlay built from it.
@@ -55,42 +57,61 @@ feature, and clippy runs with `--all-features`.
 Coverage:
 
 - `url`: payload length and printable ASCII, `--probe-url` scheme and quoting,
-  recognizing a payload, and `UrlSlot` serialization.
+  recognizing every payload, also the one of the recovery guide, which URL may
+  hold commands, and `UrlSlot` serialization.
 - `plan`: the changes on an empty and on a ready radio, callsigns, Wi-Fi
-  networks, and every blocker.
+  networks, and every blocker, also a URL that could not be put back.
 - `radio`: which URL counts as the original, the URL in use by profile and
   number, the factory URL, the saved state, nothing changed with a blocker or
-  when the state cannot be saved, the earlier state put back.
+  when the state cannot be saved, the earlier state put back, an original URL
+  that holds commands, a URL stored by hand, another radio, a stop before and
+  after the first write, a radio that falls silent, a port in use.
 - `overlay`: passwd edit (factory, already edited, missing root, extra lines),
   panel profile guard (factory, idempotent, CRLF, indentation, missing launch
-  line, `sh -n`), unit and drop-in exact contents, path table, mode constants,
-  permissions, `KillMode=process`, backup stamps.
+  line, `sh -n`, the guard of earlier versions), taking both out again, unit and
+  drop-in exact contents, path table, mode constants, permissions,
+  `KillMode=process`, which file counts as the original.
 - `bundle`: manifest matches the embedded files and hashes, every file
   present, symlink targets and collisions, manifest JSON errors.
 - `server`: fake radio HTTP client fetches `/x`, `/p`, `/cmd`, posts `/out`,
   downloads the bundle and key, sends `__quit__`; long-poll timeout; exit
   marker parsing; peer IP capture; verbose request logging; bounded request
-  log; large `/out` tail; command state, timeout, quit, and shutdown handling.
+  log; large `/out` tail; command state, timeout, stop, quit, and shutdown
+  handling.
 - `key`: generate and load ed25519, public key line, file and directory modes,
   existing key permission correction, encrypted key rejection, comment
   sanitization, relative path resolution, no overwrite.
 - `ssh`: SSH command construction and `known_hosts` quoting, user/global
-  config isolation, boot ID validation, host key fingerprint matching for
-  ports, hashed entries and multiple keys, ARP parsing for macOS, Linux, and
-  Windows, MAC and IP discovery fallbacks, timeout formatting.
+  config isolation, the order of the hosts and the error after a wait, a stop
+  during each wait, which run of Dropbear answers, host key fingerprint matching
+  for ports, hashed entries and multiple keys, ARP parsing for macOS, Linux, and
+  Windows, timeout formatting.
 - `state`: state JSON round-trip, version check before full parse, reading
-  version 1, field validation, unique temporary files, private directory and
-  file modes, backups, SSH port, per-install reset.
+  version 1 and a file of 0.2.0, field validation, unique temporary files,
+  private directory and file modes, backups, SSH port, what a later install
+  keeps, another radio.
 - `config`: defaults, TOML load and save, overrides, validation after
   overrides, resolution, explicit identity and port tracking, probe URL
-  validation, round-trippable TOML.
+  validation, round-trippable TOML, no password in the output.
 - `shell`: command script with `--post-file` and `--post-data` fallback, fake
   `wget` execution, private temporary directory, exit marker parsing and CRLF.
-- `install`: reboot change logic, scripts, panel profile backup and restore,
-  backup and restore behavior.
+- `stop`: each blocking wait ends on a stop; the first signal counts.
+- `install`: scripts, what an uninstall removes and names, the least wait after
+  a restart, which address, key and port count.
+- `install::simulation`: whole installs and uninstalls, on Unix only. A
+  simulated radio takes the changes. The shell of the computer runs its payload,
+  the command loop and the scripts of the installer in a temporary directory;
+  small scripts stand for `systemctl`, `wget` and `ssh`. The tests cover when
+  the original files are saved, a second install, an install over version 0.1.1
+  or without a state file, a backup of an earlier version, a full p19, a failed
+  download, files of the user in root's home, another radio, a failed URL
+  restore, a stop during each wait, and an uninstall without SSH. They compare
+  all files of the panel before an install and after an uninstall, and need
+  `curl`.
 - `tests/cli.rs`: clap parsing, help, exit codes, config round-trip, scoped
-  environment variables, `restore-url` and `uninstall` without a radio when the
-  URL is back.
+  environment variables, no password in an error, `restore-url` and `uninstall`
+  without a radio when the URL is back. With a script as `ssh`, on Unix only:
+  signals, the short SSH waits, and the address that the ARP table has.
 - `tests/url.rs`, `tests/overlay.rs`, `tests/server.rs`: integration coverage
   of the same contracts through the public library surface.
 
@@ -119,8 +140,8 @@ that the commands use:
 
 - A factory-new radio is prepared and restored. The whole memory of settings and
   networks is compared: after `prepare` it differs from before in the plan and
-  the payload only, after `restore` in the plan only. Each call starts the radio
-  once.
+  the payload only, after `restore` in the plan only. `check` and `prepare`
+  start the radio once, and `restore` twice, because WLAN is on then.
 - The same with PM1 in use and URL 2 selected there.
 - With Menu 650 on, or without a network, nothing is written, and no state or
   backup is left.
@@ -194,6 +215,7 @@ With a live p19 image and its key:
 ```sh
 TMD750_V102_RELEASE=/path/to/release.bin.gz \
 TMD750_V103_ZIP=/path/to/TM-D750_V103.zip \
+TMD750_DROPBEAR_BUNDLE="$PWD/bundle" \
 TMD750_P19_IMAGE=/path/to/p19.img \
 TMD750_SSH_KEY=/path/to/tmd750-linux_ed25519 \
   cargo test --release --manifest-path kenwood/Cargo.toml -p tmd750-emu \
@@ -256,7 +278,9 @@ cargo test --release --manifest-path kenwood/Cargo.toml -p tmd750-emu --test pan
 ```
 
 The container needs the Rust toolchain and the repository with its `kenwood`
-submodule checked out. The firmware directory is mounted read-only.
+submodule checked out. The firmware directory is mounted read-only. If the
+podman machine does not share the host path, copy the repository and the
+firmware into the container with `podman cp`.
 
 ## Live verification checklist
 
@@ -277,22 +301,25 @@ observed result. Keep independent reads and restores in this document.
 4. Reboot with `systemctl reboot` and with a power cycle; verify SSH both
    times. After `systemctl reboot`, wait for the microphone LEDs to turn off;
    if the radio stays off, press the power button; the installer waits at
-   least 600 seconds (10 minutes) for SSH. Verify the restart check rejects a
-   still-running pre-reboot radio and accepts a changed Dropbear main PID or
-   an observed down and up transition. QuickBoot resume preserves
-   `/proc/sys/kernel/random/boot_id` and uptime but resets PIDs, so the
-   installer uses the Dropbear main PID to detect the restart.
-5. Verify the radio's settings, WLAN, D-STAR, USB, and display still work.
-6. Verify `status`, `uninstall`, `install` again (idempotency), and
-   `restore-url`. Verify `status` exits 1 when the radio is missing or SSH
-   fails and reports `inactive` when Dropbear is stopped, `uninstall` prints
-   the removed paths and passwd result, saves cleanup state before URL
-   restore, removes the state `known_hosts` only when SSH cleanup succeeds,
-   and stops Dropbear last. Verify a reinstall refreshes the `known_hosts`
-   entry, applies a changed `--ssh-port`, applies a switch between
-   `--host-key generate` and `--host-key bundle`, and prints the new
-   fingerprint.
-7. Verify the serial console and the host-file injection as recovery paths.
+   least 600 seconds (10 minutes) for SSH. Verify that it does not take a
+   still-running radio for a restarted one, and accepts
+   [another run of Dropbear](how-it-works.md#how-a-restart-is-recognized).
+5. Verify the radio's settings, WLAN, D-STAR, USB, and display still work, and
+   that the radio still has its reflector lists.
+6. Verify `status`, `install` again, `uninstall`, and `restore-url`. Verify
+   `status` exits 1 when the radio is missing or SSH fails and reports
+   `inactive` when Dropbear is stopped. Verify the second install refreshes the
+   `known_hosts` entry, applies a changed `--ssh-port`, applies a switch between
+   `--host-key generate` and `--host-key bundle`, prints the new fingerprint,
+   keeps `original_passwd`, `original_head_profile` and the original URL in the
+   state file, and adds no directory to `/etc` on the radio.
+7. Verify that `uninstall` after the second install gives root's home and
+   `/etc/profile.d/ex5240-head.sh` their original contents, names the removed
+   files and what stays, removes the state `known_hosts` only when SSH cleanup
+   succeeds, and stops Dropbear last.
+8. Press Ctrl-C while the installer waits for the radio; verify the original URL
+   is back.
+9. Verify the serial console and the host-file injection as recovery paths.
 
 ### v1.03
 
@@ -319,28 +346,31 @@ observed result. Keep independent reads and restores in this document.
 6. Open an interactive SSH session and verify that
    `ps -ef | grep "[e]x5240-Head_main"` shows one process, the session has no
    panel startup spam, and the panel keys respond while the session is open.
-   Run `uninstall` and verify `/etc/profile.d/ex5240-head.sh` is restored from
-   the p19 backup.
+   Run `uninstall` and verify the guard is out of
+   `/etc/profile.d/ex5240-head.sh`.
 
 ## Remaining gaps
 
-- **Live runs.** The recorded runs were made on v1.03, at the panel port, with
-  URL 1 of PM Off in use. The first used version 0.1; the second used version
-  0.2.0. The [Verified on table](../README.md#verified-on) records the install
-  and status; [Current results](#current-results) records the uninstall and
-  `restore-url` details. They confirmed the identity `1.03` and `K,2,1`, the
-  command channel, `wget --post-file` or its fallback, SSH, and that QuickBoot
-  resume preserves the kernel boot ID and uptime, resets PIDs,
-  and restarts Dropbear. No live run is recorded for v1.02, for the main unit's
-  port, for another profile, or for URL 2.
+- **Live runs.** The recorded runs were made on v1.03, at the panel port or the
+  main unit's port, with URL 1 of PM Off in use. They are in the
+  [Verified on table](../README.md#verified-on) and in
+  [Current results](#current-results). They confirmed the identity `1.03` and
+  `K,2,1`, the command channel, `wget --post-file` or its fallback, SSH, and
+  that QuickBoot resume preserves the kernel boot ID and uptime, resets PIDs,
+  and restarts Dropbear. No live run is recorded for v1.02, for another profile,
+  or for URL 2.
 - **Which URL the panel downloads.** The main unit hands it URL 1 or 2,
   whichever is selected: tried in the emulator with URL 1 of PM Off and URL 2 of
   PM1. That the panel then downloads it was seen live with URL 1 of PM Off.
 - **Full installer end to end in the emulator.** `tests/emulator.rs` covers what
   the installer does with the main unit, and the kenwood `panel_update` test the
   panel Linux boot, systemd, Dropbear and SSH. No test joins them.
-- **Windows hardware.** CI tests the core logic on Windows; USB hardware and
-  emulator tests run on macOS and Linux. Windows support is best effort.
+  `install::simulation` runs whole installs, but with neither firmware: the
+  panel's shell, `wget`, systemd and Dropbear are stand-ins there.
+- **No live run.** A failed URL restore after SSH works was tried with
+  `install::simulation` only.
+- **Hosts.** The recorded runs with a radio were made on macOS. CI tests the
+  core logic on Linux and Windows; Windows support is best effort.
 - **Radio settings after install.** Verify settings, WLAN, D-STAR, USB, and
   display on live hardware.
 

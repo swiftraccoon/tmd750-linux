@@ -3,6 +3,7 @@
 use clap as _;
 use cli_console as _;
 use kenwood_tmd750 as _;
+use kenwood_transport as _;
 use rand_core as _;
 use serde as _;
 use serde_json as _;
@@ -20,10 +21,9 @@ use toml as _;
 
 use tmd750_linux::overlay::{
     ARMHF_CONF, AUTHORIZED_KEYS, AUTHORIZED_KEYS_PARITY, DROPBEAR_BIN, DROPBEAR_DIR, DROPBEAR_HOME,
-    DROPBEAR_LIB_DIR, DROPIN, HEAD_PROFILE, HEAD_PROFILE_BACKUP, HOST_KEY, LD_SO_CACHE, MODE_DIR,
-    MODE_FILE, MODE_KEY, MODE_SCRIPT, MODE_SHADOW, PASSWD, ROOT_HOME, SHADOW, UNIT, WANTS_DIR,
-    WANTS_LINK, armhf_conf, authorized_keys, backup_dir, dropbear_unit, edit_passwd,
-    guard_head_profile, root_home, wpa_dropin,
+    DROPBEAR_LIB_DIR, DROPIN, HEAD_PROFILE, HOST_KEY, LD_SO_CACHE, MODE_DIR, MODE_FILE, MODE_KEY,
+    MODE_SCRIPT, MODE_SHADOW, PASSWD, ROOT_HOME, SHADOW, UNIT, WANTS_DIR, WANTS_LINK, armhf_conf,
+    authorized_keys, dropbear_unit, edit_passwd, guard_head_profile, root_home, wpa_dropin,
 };
 
 const FACTORY_PASSWD: &str = "root:x:0:0:root:/home/root:/bin/sh\n\
@@ -181,15 +181,6 @@ fn authorized_keys_trims_and_ends_with_one_newline() {
 }
 
 #[test]
-fn backup_dir_uses_the_stamp() {
-    assert_eq!(
-        backup_dir("20261225T120000Z"),
-        "/etc/dropbear.backup-20261225T120000Z",
-        "backup directory name"
-    );
-}
-
-#[test]
 fn overlay_paths_match_the_verified_layout() {
     assert_eq!(DROPBEAR_DIR, "/etc/dropbear", "dropbear directory");
     assert_eq!(DROPBEAR_BIN, "/etc/dropbear/dropbear", "dropbear binary");
@@ -237,10 +228,6 @@ fn overlay_paths_match_the_verified_layout() {
         HEAD_PROFILE, "/etc/profile.d/ex5240-head.sh",
         "panel profile path"
     );
-    assert_eq!(
-        HEAD_PROFILE_BACKUP, "ex5240-head.sh",
-        "panel profile backup name"
-    );
     assert_eq!(MODE_FILE, 0o644, "ordinary file mode");
     assert_eq!(MODE_KEY, 0o600, "key file mode");
     assert_eq!(MODE_DIR, 0o700, "directory mode");
@@ -249,12 +236,16 @@ fn overlay_paths_match_the_verified_layout() {
 }
 
 #[test]
-fn guard_head_profile_wraps_the_launch() {
+fn guard_head_profile_ends_the_script_once_the_panel_program_has_started() {
     let script = "/usr/bin/ex5240-Head_main -diSTM0 &\n";
     let guarded = guard_head_profile(script).unwrap();
     assert!(
-        guarded.contains("if ! ps -ef | grep -q \"[e]x5240-Head_main\"; then"),
-        "the guard is added: {guarded}"
+        guarded.starts_with("if ps -ef | grep -q \"[e]x5240-Head_main\" || "),
+        "the guard comes first: {guarded}"
+    );
+    assert!(
+        guarded.ends_with(&format!("then return; fi\n{script}")),
+        "the script itself stays: {guarded}"
     );
     assert_eq!(
         guard_head_profile(&guarded).unwrap(),

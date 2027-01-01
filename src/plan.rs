@@ -12,6 +12,7 @@ use kenwood_tmd750::{Change, Setting, Settings};
 
 use crate::config::{ResolvedConfig, WlanSecurity};
 use crate::error::Result;
+use crate::url::{UrlSlot, is_payload, runs_commands};
 
 /// The own callsign for a radio that has none.
 const DEFAULT_CALLSIGN: &str = "N0CALL A";
@@ -28,6 +29,12 @@ const OWN_CALLSIGNS: [Setting; 6] = [
 ];
 /// The blocker of a radio that joins no network.
 const NO_NETWORK: &str = "Menu 711 (WLAN) has no usable access point; supply --wlan-ssid and --wlan-password or configure one in Menu 711";
+
+/// The menus of all that an install can change. An uninstall leaves them as they
+/// are.
+pub const MENUS: [&str; 9] = [
+    "651", "660", "661", "662", "664", "710", "711", "980", "986",
+];
 
 /// What an install changes in the radio, apart from the URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +71,9 @@ impl Plan {
             blockers: Vec::new(),
         };
         plan.check_radio(settings);
+        let url = url_blocker(settings);
+        plan.blockers
+            .extend(url.unwrap_or_else(|error| Some(error.to_string())));
         plan.set_callsigns(settings, config);
         let server = settings.get(Setting::DvGatewayRepeaterServer);
         let has_server = server.is_recognized() && !server.as_str().trim().is_empty();
@@ -207,6 +217,25 @@ impl Plan {
     }
 }
 
+/// Why an install could not put the URL in use back, which it replaces. A payload
+/// does not go back.
+fn url_blocker(settings: &Settings) -> Result<Option<String>> {
+    let slot = UrlSlot::in_use(settings)?;
+    let held = slot.read(settings)?;
+    let why = if held.is_empty() {
+        "is empty, and an install could not put that back".to_owned()
+    } else if !is_payload(&held) && runs_commands(&held) {
+        format!(
+            "is {held:?}. The radio's shell can run a part of it, so an install would not put it back"
+        )
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "The {slot} {why}; store a plain URL with tmd750-repl first"
+    )))
+}
+
 /// The callsign that `setting` holds in the profile in use.
 fn stored_callsign(settings: &Settings, setting: Setting) -> Option<DstarCallsign> {
     let callsign = settings.get(setting);
@@ -297,9 +326,10 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::config::Config;
+    use crate::url::factory_url;
 
-    /// The memory of a radio in which every byte is 0, but for `changes` and the
-    /// network `home`: WLAN is off, and the DV gateway has no callsign.
+    /// The memory of an [`empty_radio`], but for `changes` and the network `home`: WLAN
+    /// is off, and the DV gateway has no callsign.
     pub(crate) fn radio_with<const N: usize>(changes: [(Setting, &str); N]) -> Configuration {
         let mut memory = empty_radio("1.03");
         let mut networks = AccessPointList::default();
@@ -310,7 +340,8 @@ pub(crate) mod tests {
         memory
     }
 
-    /// The memory of a radio in which every byte is 0.
+    /// The memory of a radio in which every byte is 0, but for its first reflector
+    /// hosts URL.
     fn empty_radio(firmware: &str) -> Configuration {
         let identity = Identity {
             model: RadioModel::TmD750,
@@ -322,7 +353,9 @@ pub(crate) mod tests {
             .flat_map(Region::pages);
         let pages = Settings::pages().iter().copied().chain(networks);
         let pages = pages.map(|page| (page, vec![0; page.len()]));
-        Configuration::from_pages(identity, pages).unwrap()
+        let mut memory = Configuration::from_pages(identity, pages).unwrap();
+        change(&mut memory, [(Setting::ReflectorHostsUrl, factory_url())]);
+        memory
     }
 
     pub(crate) fn change<const N: usize>(
@@ -436,6 +469,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_menu_of_every_change_is_named() {
+        let mut memory = empty_radio("1.03");
+        change(&mut memory, [(Setting::DvGatewayReflectorHosts, "SD Card")]);
+        let drive = Setting::UsbFunction.to("Mass Storage").unwrap();
+        memory.change_settings([drive.allow_disconnect()]).unwrap();
+        fill(&mut memory, "dv.GatewayType", 0xFF);
+        fill(&mut memory, "radio.DvGatewayInterface", 0xFF);
+        let config = Config {
+            wlan_ssid: Some("home".to_owned()),
+            wlan_password: Some("a password".to_owned()),
+            ..Config::default()
+        };
+        let plan = plan(&memory, config);
+        let menu = |change: &Change| change.setting().menu().unwrap().number();
+        let mut menus: Vec<&str> = plan.changes.iter().map(menu).collect();
+        menus.extend(plan.network.map(|_network| "711"));
+        menus.sort_unstable();
+        menus.dedup();
+        assert_eq!(menus, MENUS, "each of them, and no other");
+    }
+
+    #[test]
     fn a_gateway_in_use_and_a_missing_network_both_block() {
         let mut memory = empty_radio("1.03");
         change(&mut memory, READY);
@@ -470,6 +525,45 @@ pub(crate) mod tests {
             "The radio is TM-D750 / 1.00 / K,2,1; an install supports TM-D750 / 1.02 / K,2,1 and TM-D750 / 1.03 / K,2,1",
             "firmware 1.00"
         );
+    }
+
+    #[test]
+    fn a_url_that_could_not_be_put_back_blocks() {
+        let mut memory = radio_with(READY);
+        let with_url = |memory: &mut Configuration, url: &str| {
+            let change = Setting::ReflectorHostsUrl.to(url).unwrap();
+            memory
+                .change_settings([change.allow_shell_commands()])
+                .unwrap();
+        };
+        with_url(&mut memory, "'https://example.test/hosts.txt?a=1&b=2'");
+        let text = blocker(&memory, Config::default());
+        for part in [
+            "reflector hosts URL 1 of PM Off",
+            "'https://example.test/hosts.txt?a=1&b=2'",
+            "tmd750-repl",
+        ] {
+            assert!(text.contains(part), "{part} is named: {text}");
+        }
+
+        with_url(&mut memory, "http://example.test/hosts.txt");
+        assert!(plan(&memory, Config::default()).is_ready(), "a plain URL");
+        let payload = crate::url::build_payload(None, std::net::Ipv4Addr::LOCALHOST, 8000);
+        with_url(&mut memory, &payload.unwrap());
+        assert!(plan(&memory, Config::default()).is_ready(), "a payload");
+
+        // Nothing, no text, and then neither of the two URLs.
+        for (field, byte) in [
+            ("dv.ReflectorHostsUrlList[0].Url", 0),
+            ("dv.ReflectorHostsUrlList[0].Url", 0x80),
+            ("dv.ReflectorHostsSelect", 0xFF),
+        ] {
+            fill(&mut memory, field, byte);
+            let text = blocker(&memory, Config::default());
+            for part in ["reflector hosts URL", "PM Off"] {
+                assert!(text.contains(part), "{field}: {part} is named: {text}");
+            }
+        }
     }
 
     #[test]

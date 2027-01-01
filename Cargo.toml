@@ -28,10 +28,11 @@ thiserror = "2"
 time = "0.3"
 tiny_http = "0.12"
 tmd750-panel = { path = "kenwood/crates/tmd750-panel" }
-tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "time"] }
 toml = "0.8"
 
 [dev-dependencies]
+kenwood-transport = { path = "kenwood/crates/kenwood-transport" }
 tempfile = "3"
 tmd750-emu = { path = "kenwood/crates/tmd750-emu" }
 tmd750-fw = { path = "kenwood/crates/tmd750-fw" }

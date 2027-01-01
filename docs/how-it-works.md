@@ -64,7 +64,9 @@ The installer writes the payload over USB together with the settings, in one
 programming session of about half a minute: it reads the radio's settings, saves
 the original URL in its state, saves them as a backup, writes the changes and
 reads them back. The radio does not receive meanwhile, and starts again
-afterwards. If the backup or the state cannot be saved, nothing is written.
+afterwards. When WLAN is on, a session of about a second turns it off before,
+because the panel program can crash otherwise, and the long one turns it on
+again. If the backup or the state cannot be saved, nothing is written.
 
 ## The root command channel
 
@@ -117,16 +119,20 @@ sources the same script and starts a second instance. The second instance
 competes for the panel hardware, prints its startup log to the SSH session, and
 blocks panel key presses while the session is open.
 
-The installer wraps the launch line in a running-instance check:
+The installer puts one line in front of the script:
 
 ```sh
-if ! ps -ef | grep -q "[e]x5240-Head_main"; then
-    /usr/bin/ex5240-Head_main -diSTM0 &
-fi
+if ps -ef | grep -q "[e]x5240-Head_main" || grep -q " /mnt ext4 " /proc/mounts; then return; fi
 ```
 
+It ends the script while a panel program runs, and also after one has ended:
+the panel program mounts p19 at `/mnt`, and the mount stays. At boot neither is
+the case, and the script starts the panel program. Versions 0.1.1 and 0.2.0 put
+a check around the launch line alone. A later install replaces it.
+
 The guard preserves the rest of the script and the serial console logs. The
-installer backs up the original file on p19 and restores it on `uninstall`.
+installer saves the original script on your computer first, and `uninstall`
+takes the guard out again, in either form.
 
 ## The Dropbear bundle
 
@@ -198,15 +204,24 @@ After SSH works, the installer writes the original URL back in a second
 programming session, to the profile and number that it was taken from. The radio
 starts again. Normal XLX host updates then work again.
 
-If the restore fails, the original URL stays in the state file, and
-`tmd750-linux restore-url` writes it back later. `--keep-url` leaves
-the temporary URL in place on purpose, which is useful for debugging; the
-radio will contact your computer whenever it downloads the list, until you
-restore the URL.
+If the restore fails, the installer tries it once more, unless the radio has to
+be turned off and on first. If the URL is still not back, the original stays in
+the state file. SSH works all the same: the installer prints how to log in,
+skips the reboot, says how to put the URL back, and exits with 1; see
+[Recovery](recovery.md#restore-the-reflector-hosts-url).
+
+`--keep-url` leaves the temporary URL in place on purpose, which is useful for
+debugging; the radio will contact your computer whenever it downloads the list,
+until you restore the URL.
 
 An install can find the temporary URL of an earlier one in the radio. It then
 keeps the original URL of the state file. When no state file knows the original,
 the factory URL takes its place, and the installer says so.
+
+The radio's shell can run a part of any URL with a sign such as `;`, `&` or a
+space. The installer stores no such URL but its own. If the one in use is of
+that kind, the install is blocked, because it could not be put back; store a
+plain URL with `tmd750-repl` first.
 
 ## The whole sequence
 
@@ -218,7 +233,9 @@ sequenceDiagram
     participant P as Panel Linux (root)
     U->>T: tmd750-linux install
     T->>T: load or generate SSH key, start HTTP server, build payload
-    T->>R: enter programming mode, read settings and WLAN networks
+    T->>R: when WLAN is on: turn it off in a short session
+    R-->>R: radio restarts
+    T->>R: enter programming mode, turn WLAN on again, read settings and WLAN networks
     T->>T: plan changes, save backup and state
     T->>R: write settings and temporary URL, leave programming mode
     R-->>R: radio restarts
@@ -228,7 +245,9 @@ sequenceDiagram
     T->>P: /cmd: start Dropbear, verify
     T->>P: ssh -i key root@radio: id, uname -a
     T->>P: /cmd: __quit__ (end command loop)
-    T->>R: enter programming mode, restore original URL, leave it
+    T->>R: turn WLAN off in a short session
+    R-->>R: radio restarts
+    T->>R: enter programming mode, turn WLAN on again, restore original URL, leave it
     R-->>R: radio restarts
     T->>P: ssh: systemctl reboot, wait for SSH, verify
     T-->>U: key path, radio IP, ssh command, verification result
@@ -238,21 +257,22 @@ sequenceDiagram
 
 | Item | Where | Restored or removed by |
 | --- | --- | --- |
-| D-STAR, WLAN and USB settings | Main unit settings; see [Radio settings](configuration.md#radio-settings) | Not restored; `before-install-*.d750` holds the earlier values |
+| D-STAR, WLAN and USB settings | Main unit settings; see [Radio settings](configuration.md#radio-settings) | Not restored; the first `before-install-*.d750` holds the earlier values |
 | Temporary URL | Main unit settings, in the place of the reflector hosts URL in use | The installer at the end; `restore-url` or `uninstall` |
-| Dropbear and libraries | `/etc/dropbear/` on p19 | `uninstall` removes `/etc/dropbear` |
+| Dropbear and libraries | `/etc/dropbear/` on p19 | `uninstall` removes `/etc/dropbear`, but not your own files in root's home there |
 | Authorized keys | `/etc/dropbear/home/.ssh/authorized_keys` and `/etc/dropbear/authorized_keys` | `uninstall` removes `/etc/dropbear` |
 | Host key | `/etc/dropbear/dropbear_ed25519_host_key`, generated on first start or the bundled key with `--host-key bundle` | `uninstall` removes `/etc/dropbear` |
-| Root home | `/etc/passwd` on p19 | `uninstall` restores the backup |
-| Panel profile guard | `/etc/profile.d/ex5240-head.sh` on p19 | `uninstall` restores the backup |
-| Shadow copy | `/etc/shadow` on p19 if absent | `uninstall` removes it if it was added |
+| Root home | `/etc/passwd` on p19 | `uninstall` sets the one from before the first install, or `/home/root`; other changes in the file stay |
+| Panel profile guard | `/etc/profile.d/ex5240-head.sh` on p19 | `uninstall` takes it out; other changes in the file stay |
 | systemd unit and wants link | `/etc/systemd/system/dropbear.service` and `multi-user.target.wants/` | `uninstall` removes both |
 | WLAN drop-in | `/etc/systemd/system/wpa_supplicant@wlan0.service.d/10-dropbear.conf` | `uninstall` removes it |
-| Library parity files | `/etc/ld.so.conf.d/armhf.conf` and `/etc/ld.so.cache` | `uninstall` removes them if they were added |
+| Library path | `/etc/ld.so.conf.d/armhf.conf` | `uninstall` removes it |
+| Copies of `/etc/shadow` and `/etc/ld.so.cache` | p19, if absent there | `uninstall` removes those that the state records as added, and names the others |
 
 On persistent storage, the installer writes p19 and these settings of the main
 unit. It does not write a firmware image or any other flash partition; temporary
-files live in `/tmp`.
+files live in `/tmp`. Before the first change on p19, it saves `/etc/passwd` and
+the panel profile [on your computer](recovery.md#the-original-files).
 
 ## Failure behavior
 
@@ -260,22 +280,47 @@ files live in `/tmp`.
   and writes nothing.
 - If the radio [stops answering](troubleshooting.md#the-radio-stops-answering)
   while its memory is read, nothing was written.
-- If a step fails after the URL write, the installer tries to restore the
-  original URL, keeps the state and backups, and prints the failing step and
-  recovery commands.
-- If the radio never contacts the computer, the installer times out, restores
-  the URL as a best effort, and prints the failing step and recovery commands.
-- Rerunning `install` is safe. It reuses the existing key, restarts Dropbear,
-  updates the bundle, unit, drop-in and panel profile guard, refreshes the
-  `known_hosts` entry, and keeps the existing state and backups. The state is
-  saved after each step.
-- Reboot verification records the Dropbear main PID before the reboot, waits
-  at least 600 seconds (10 minutes) for SSH, and accepts a changed PID or an
-  observed down and up transition, so a still-running pre-reboot radio is not
-  accepted. QuickBoot resume preserves the kernel boot ID and uptime but resets
-  PIDs, so the Dropbear main PID is the restart marker. The radio may restart
-  on its own or stay off after the long shutdown; if it stays off, press the
-  power button when the microphone LEDs turn off. The installer prints this
-  instruction. The verified address is used in the summary and SSH command.
+- If a step between the URL write and the first SSH login fails, the installer
+  prints why, restores the original URL, keeps the state and backups, and exits
+  with 1. If the URL cannot be restored, it prints what is left to do.
+- If the radio does not contact the computer within 120 seconds (`--timeout`),
+  that is such a failed step. The error lists
+  [what to check](troubleshooting.md#the-radio-did-not-contact-the-laptop).
+- Ctrl-C, `SIGTERM` and `SIGHUP` end every wait. A write to the radio's memory
+  is finished first, and an install restores the original URL. The exit code is
+  130, 143 or 129. A second signal ends the program at once; it then prints what
+  is left to do.
+- The state names the original URL and the files of an install before they are
+  written, so `restore-url` and `uninstall` know what to do after an install
+  that did not get to its end.
+- A failed reboot verification is a warning. The exit code is 1, although SSH
+  worked before the reboot.
 - The private key is never overwritten. An existing key at the chosen path is
   used and its public key is installed.
+
+### A second install
+
+Running `install` again on the same radio replaces the bundle, key, unit and
+drop-in and restarts Dropbear. It keeps the state's record of what was there
+before the first install: the original URL, `/etc/passwd`, the panel profile and
+the files that were added. Keep the first `.d750` backup.
+
+The installer knows a radio by its WLAN MAC address. On another radio it moves
+the state of the first one to a directory `radio-<MAC>` in the state directory,
+says so, and begins a state of its own. Use the first one with `--state-dir`.
+
+A radio can carry the edits of an install that the state does not record, for
+example because the state file is gone. The installer then does not take its own
+edit for the original. It records the panel profile without the guard. Root's
+earlier home is not known, so it says that an uninstall will set the one of the
+firmware, `/home/root`.
+
+### How a restart is recognized
+
+Before the reboot the installer notes which run of Dropbear answers: its process
+ID, its start time and the kernel's boot ID. After the reboot it accepts only
+another run, so a radio that has not gone down yet does not count, and neither
+does a short loss of the network. The boot ID alone does not tell, because a
+QuickBoot resume keeps it. The radio may restart on its own or stay off after
+the long shutdown; if it stays off, press the power button when the microphone
+LEDs turn off.

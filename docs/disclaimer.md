@@ -53,14 +53,12 @@ access, or service from Kenwood. The [Recovery](recovery.md) guide may help,
 but it may not recover every bricked radio. The authors cannot recover your
 radio for you.
 
-The installer saves the original URL and `.d750` backups on your computer and
-copies of the existing p19 files under
-`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio, and it
-restores the URL when it finishes. No backup is a guarantee, and the on-radio
-p19 copies are lost if p19 is reformatted or damaged. You should save your own
-copy of the radio's settings and memories before you install, for example with
-Kenwood's MCP-D750 or a `.d750` export, and keep the installer's backups until
-you are satisfied that the radio works.
+The installer saves the original URL, the two files that it edits on p19 and
+`.d750` backups on your computer, and it restores the URL when it finishes. No
+backup is a guarantee. You should save your own copy of the radio's settings and
+memories before you install, for example with Kenwood's MCP-D750 or a `.d750`
+export, and keep the installer's backups until you are satisfied that the radio
+works.
 
 A live installer run is recorded for v1.03, and none for v1.02. The automated
 tests cover the host, the emulator, and the v1.03 systemd/Dropbear boot test,

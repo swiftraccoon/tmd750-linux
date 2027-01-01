@@ -8,7 +8,7 @@
 //! the WLAN drop-in that starts Dropbear after the panel restarts the WLAN
 //! service, the panel profile guard, and the `ld.so` parity files.
 
-pub use tmd750_panel::profile::HEAD_PROFILE;
+pub use tmd750_panel::profile::{HEAD_PROFILE, unguard_head_profile};
 pub use tmd750_panel::services::{
     DROPBEAR_AUTHORIZED_KEYS as AUTHORIZED_KEYS_PARITY, DROPBEAR_UNIT as UNIT,
 };
@@ -45,10 +45,13 @@ pub const ARMHF_CONF_DIR: &str = "/etc/ld.so.conf.d";
 pub const ARMHF_CONF: &str = "/etc/ld.so.conf.d/armhf.conf";
 /// The dynamic linker cache on the overlay.
 pub const LD_SO_CACHE: &str = "/etc/ld.so.cache";
-/// The backup name of the login profile script on p19.
-pub const HEAD_PROFILE_BACKUP: &str = "ex5240-head.sh";
+/// The start of the directories in which version 0.2.0 and earlier made a backup
+/// at each install. Nothing reads them.
+pub(crate) const OLD_BACKUPS: &str = "/etc/dropbear.backup-";
 /// Root's home directory in the edited password file.
 pub const ROOT_HOME: &str = DROPBEAR_HOME;
+/// Root's home directory in the password file of firmware 1.02 and 1.03.
+pub const FACTORY_ROOT_HOME: &str = "/home/root";
 /// Mode of ordinary overlay files.
 pub const MODE_FILE: u32 = 0o644;
 /// Mode of SSH key files.
@@ -180,16 +183,74 @@ pub fn root_home(passwd: &str) -> Option<&str> {
     None
 }
 
-/// Wrap the panel program launch in a running-instance check.
+/// Whether a password file has the edit of an install.
+#[must_use]
+pub fn is_edited_passwd(passwd: &str) -> bool {
+    root_home(passwd) == Some(ROOT_HOME)
+}
+
+/// Take the edit of an install out of a password file.
 ///
-/// The script is returned unchanged when it already contains the guard.
+/// Root gets the home directory of `original` again, the file from before the
+/// install, or else [`FACTORY_ROOT_HOME`]. Everything else stays, such as a user
+/// that was added since. `None` when the file does not have the edit.
+#[must_use]
+pub fn restore_passwd(passwd: &str, original: Option<&str>) -> Option<String> {
+    if !is_edited_passwd(passwd) {
+        return None;
+    }
+    let home = original.filter(|original| !is_edited_passwd(original));
+    let home = home.and_then(root_home).filter(|home| !home.is_empty());
+    edit_passwd(passwd, home.unwrap_or(FACTORY_ROOT_HOME)).ok()
+}
+
+/// The password file from before the first install, when that is known.
+///
+/// It is the `current` one, or the `recorded` one of an earlier install once the
+/// current one has the edit of an install.
+pub(crate) fn original_passwd<'a>(current: &'a str, recorded: Option<&'a str>) -> Option<&'a str> {
+    // Version 0.1.1 can have recorded a file with its own edit.
+    let files = [Some(current), recorded];
+    files
+        .into_iter()
+        .flatten()
+        .find(|file| !is_edited_passwd(file))
+}
+
+/// Let the panel profile do nothing once a panel program has started.
+///
+/// The script is returned unchanged when it already contains the guard. The
+/// guard of version 0.2.0 and earlier, around the launch line alone, is
+/// replaced.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Overlay`] when the script has no launch line and no guard.
 pub fn guard_head_profile(script: &str) -> Result<String> {
-    tmd750_panel::profile::guard_head_launch(script)
+    tmd750_panel::profile::guard_head_profile(script)
         .map_err(|error| Error::Overlay(error.to_string()))
+}
+
+/// Whether the panel profile looks for a running panel program in another form
+/// than an install writes, so that [`unguard_head_profile`] leaves it alone.
+#[must_use]
+pub fn has_other_guard(script: &str) -> bool {
+    is_guarded(script) && unguard_head_profile(script).is_none()
+}
+
+/// Whether the panel profile looks for a running panel program, in any form.
+fn is_guarded(script: &str) -> bool {
+    script.contains("[e]x5240-Head_main")
+}
+
+/// The panel profile from before the first install.
+///
+/// It is the `current` one, or the `recorded` one of an earlier install once the
+/// current one has a guard. Without a record, the guard of an install is taken out.
+pub(crate) fn original_head_profile(current: &str, recorded: Option<&str>) -> String {
+    let recorded = recorded.filter(|_script| is_guarded(current));
+    let unguarded = || unguard_head_profile(current).unwrap_or_else(|| current.to_owned());
+    recorded.map_or_else(unguarded, str::to_owned)
 }
 
 /// The `authorized_keys` text for a public key: the trimmed key and one final
@@ -208,16 +269,6 @@ pub fn authorized_keys(public_key: &str) -> Result<String> {
     let mut keys = trimmed.to_owned();
     keys.push('\n');
     Ok(keys)
-}
-
-/// The backup directory on the overlay for a timestamp, for example
-/// `/etc/dropbear.backup-20261225T170304Z`.
-///
-/// `stamp` must be a non-empty filename-safe component without `/`, `\`, or
-/// `..`. Callers use [`crate::state::backup_stamp`].
-#[must_use]
-pub fn backup_dir(stamp: &str) -> String {
-    format!("{DROPBEAR_DIR}.backup-{stamp}")
 }
 
 /// Split a line into its content and its line ending (`\n`, `\r\n`, or
@@ -335,12 +386,38 @@ daemon:x:2:2:daemon:/sbin:/sbin/nologin
     }
 
     #[test]
-    fn backup_dir_uses_the_stamp() {
-        assert_eq!(
-            backup_dir("20261225T170304Z"),
-            "/etc/dropbear.backup-20261225T170304Z",
-            "backup directory"
-        );
+    fn the_original_password_file_is_one_without_the_edit() {
+        let factory = "root:x:0:0:root:/home/root:/bin/sh\n";
+        let other = "root:x:0:0:root:/srv/root:/bin/sh\n";
+        let edited = edit_passwd(factory, ROOT_HOME).unwrap();
+        for (current, recorded, original) in [
+            (factory, None, Some(factory)),
+            (factory, Some(other), Some(factory)),
+            (&edited, Some(other), Some(other)),
+            (&edited, Some(&edited), None),
+            (&edited, None, None),
+        ] {
+            let found = original_passwd(current, recorded);
+            assert_eq!(found, original, "{current:?} with {recorded:?}");
+        }
+    }
+
+    #[test]
+    fn the_original_panel_profile_has_no_guard_of_an_install() {
+        let script = "#APL\n/usr/bin/ex5240-Head_main -diSTM0 &\n";
+        let guarded = guard_head_profile(script).unwrap();
+        let by_hand = format!("ps -ef | grep -q \"[e]x5240-Head_main\" ||\n{script}");
+        for (current, recorded, original) in [
+            (script, None, script),
+            (script, Some("earlier\n"), script),
+            (&guarded, Some("earlier\n"), "earlier\n"),
+            (&guarded, None, script),
+            (&by_hand, Some("earlier\n"), "earlier\n"),
+            (&by_hand, None, &by_hand),
+        ] {
+            let found = original_head_profile(current, recorded);
+            assert_eq!(found, original, "{current:?} with {recorded:?}");
+        }
     }
 
     #[test]
@@ -453,6 +530,80 @@ daemon:x:2:2:daemon:/sbin:/sbin/nologin
             ),
             "NUL in home is an error"
         );
+    }
+
+    #[test]
+    fn restore_passwd_takes_out_only_the_edit() {
+        let edited = edit_passwd(FACTORY_PASSWD, ROOT_HOME).unwrap();
+        assert_eq!(
+            restore_passwd(&edited, Some(FACTORY_PASSWD)).as_deref(),
+            Some(FACTORY_PASSWD),
+            "the file from before the install"
+        );
+        assert_eq!(
+            restore_passwd(FACTORY_PASSWD, Some(FACTORY_PASSWD)),
+            None,
+            "nothing to take out"
+        );
+        let user = "user:x:1000:1000:User:/home/user:/bin/sh\n";
+        assert_eq!(
+            restore_passwd(&format!("{edited}{user}"), Some(FACTORY_PASSWD)),
+            Some(format!("{FACTORY_PASSWD}{user}")),
+            "a user that was added since stays"
+        );
+        let elsewhere = edit_passwd(FACTORY_PASSWD, "/root").unwrap();
+        assert_eq!(
+            restore_passwd(&edited, Some(&elsewhere)),
+            Some(elsewhere),
+            "root gets the home that it had"
+        );
+        for unknown in [None, Some(edited.as_str()), Some("")] {
+            assert_eq!(
+                restore_passwd(&edited, unknown).as_deref(),
+                Some(FACTORY_PASSWD),
+                "the factory home where the original is {unknown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unguard_head_profile_undoes_the_guard() {
+        const LAUNCH: &str = "/usr/bin/ex5240-Head_main -diSTM0 &";
+        for script in [
+            format!("#APL\n{LAUNCH}\n"),
+            format!("#APL\r\n  {LAUNCH}\r\necho\r\n"),
+            LAUNCH.to_owned(),
+        ] {
+            let guarded = guard_head_profile(&script).unwrap();
+            assert_ne!(guarded, script, "it has the guard");
+            assert_eq!(unguard_head_profile(&guarded), Some(script), "undone");
+        }
+        for no_guard in [LAUNCH, ""] {
+            assert_eq!(unguard_head_profile(no_guard), None, "{no_guard:?}");
+            assert!(!has_other_guard(no_guard), "{no_guard:?}");
+        }
+    }
+
+    /// Radios that version 0.1.1 or 0.2.0 has set up have this guard.
+    #[test]
+    fn the_guard_of_earlier_versions_is_replaced_and_undone() {
+        let factory = "#APL\n/usr/bin/ex5240-Head_main -diSTM0 &\necho\n";
+        let earlier = "#APL\nif ! ps -ef | grep -q \"[e]x5240-Head_main\"; then\n    \
+                       /usr/bin/ex5240-Head_main -diSTM0 &\nfi\necho\n";
+        assert_eq!(
+            guard_head_profile(earlier).unwrap(),
+            guard_head_profile(factory).unwrap(),
+            "an install replaces it"
+        );
+        assert_eq!(
+            unguard_head_profile(earlier).as_deref(),
+            Some(factory),
+            "an uninstall takes it out"
+        );
+        assert!(!has_other_guard(earlier), "it is the one of an install");
+        let by_hand = earlier.replace("fi\n", "else\n  echo\nfi\n");
+        assert_eq!(unguard_head_profile(&by_hand), None, "left alone");
+        assert!(has_other_guard(&by_hand), "and reported");
     }
 
     #[test]

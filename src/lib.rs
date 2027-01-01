@@ -28,6 +28,7 @@
 //! | [`shell`] | Root command channel over HTTP |
 //! | [`ssh`] | SSH commands, verification and address discovery |
 //! | [`state`] | Installer state and backup records |
+//! | [`stop`] | Ending a command early, for example with Ctrl-C |
 //! | [`url`] | Reflector URL payload, and where the radio keeps the URL |
 //!
 //! # Quick start
@@ -43,15 +44,16 @@
 //!
 //! The public flows are `async` and require a Tokio runtime with the I/O and
 //! time drivers enabled. [`main`](crate::cli::run) owns the runtime for the
-//! command; library callers supply their own.
+//! command; library callers supply their own, and a [`Stop`] with which another
+//! thread can end a flow early.
 //!
 //! ```no_run
-//! use tmd750_linux::{Config, install};
+//! use tmd750_linux::{Config, Stop, install};
 //!
 //! # async fn example() -> Result<(), tmd750_linux::Error> {
 //! let loaded = Config::load(None)?;
 //! let resolved = loaded.config.resolve(loaded.path)?;
-//! let report = install(&resolved).await?;
+//! let report = install(&resolved, &Stop::default()).await?;
 //! println!("{}", report.ssh_command);
 //! # Ok(())
 //! # }
@@ -81,6 +83,7 @@ pub mod server;
 pub mod shell;
 pub mod ssh;
 pub mod state;
+pub mod stop;
 pub mod url;
 
 pub use config::{
@@ -91,3 +94,4 @@ pub use install::{
     InstallReport, RestoreReport, StatusReport, UninstallReport, check, install, restore_url,
     status, uninstall,
 };
+pub use stop::Stop;

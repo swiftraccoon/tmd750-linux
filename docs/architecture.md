@@ -19,20 +19,21 @@ module owns one responsibility:
 | `cli.rs` | `clap` command and option definitions for `install`, `status`, `uninstall`, `restore-url`, and `config`, plus the global `--config` and `-v`/`--verbose` options. |
 | `config.rs` | `Config`, `ConfigOverrides`, `ResolvedConfig`, and `HostKeyMode`. Loads TOML, applies overrides, resolves defaults and paths, and serializes `to_toml`. |
 | `error.rs` | `Error` and `Result`. `Error` is `#[non_exhaustive]`. A failed call to the radio keeps the message of `kenwood-tmd750`, which says what was written and what to do. |
-| `plan.rs` | `Plan`: the settings and the Wi-Fi network that an install changes, and what blocks it. |
-| `radio.rs` | What the installer does with the radio: `find`, `check`, `prepare`, `restore`, and `read_url`, with at most one programming session each. All but `find` take a radio on any `ControlHost`, so the emulator tests make the same calls. |
+| `stop.rs` | `Stop`: the request to end early, by a signal (`on_signals`) or a caller (`ask`). Every wait looks at it. |
+| `plan.rs` | `Plan`: the settings and the Wi-Fi network that an install changes, and what blocks it. `MENUS`: the menus of all settings that an install can change. |
+| `radio.rs` | What the installer does with the radio: `find`, `check`, `prepare`, `restore`, and `read_url`, with one programming session each, and a short one before it when a call writes while WLAN is on. All but `find` take a radio on any `ControlHost`, so the emulator tests and the simulated radio in `radio/fake.rs` get the same calls. |
 | `url.rs` | Payload construction (`build_payload`) and recognition (`is_payload`), and `UrlSlot`, the profile and the number of a stored URL. |
 | `server.rs` | `RadioServer`: local HTTP server (`start`, `base_url`), endpoint handlers, peer IP capture (`radio_ip`), command queue, long-poll, verbose request logging (`set_verbose`, `request_log`), and `wait_for_radio`, `send_command`, `set_file`, `quit`, `shutdown`. |
 | `shell.rs` | `CommandResult`, the `/p` command-loop script (`command_script`), exit-marker parsing (`parse_exit_marker`), and command execution over the server (`run`, `run_checked`). |
 | `bundle.rs` | Embedded Dropbear bundle (`include_bytes!`), `FILES`, `SYMLINKS`, `MANIFEST`, `verify`, `file`, `checksums`, and `manifest`. |
-| `overlay.rs` | p19 paths and constants, the Dropbear unit, the WPA drop-in, `armhf.conf`, `edit_passwd`, `root_home`, `guard_head_profile`, `authorized_keys`, and `backup_dir`. |
+| `overlay.rs` | p19 paths and constants, the Dropbear unit, the WPA drop-in, `armhf.conf`, `edit_passwd`, `is_edited_passwd`, `restore_passwd`, `root_home`, `guard_head_profile`, `unguard_head_profile`, and `authorized_keys`. |
 | `key.rs` | `SshKey` loading and ed25519 generation with the `ssh-key` crate. Never overwrites an existing key. |
-| `ssh.rs` | `SshTarget`, `ssh_command`, `ssh_command_line`, `verify`, `reboot`, `boot_id`, `dropbear_pid`, `host_key_fingerprint`, `wait_for_ssh`, `default_ipv4`, `find_ips_by_mac`, `find_ip_by_mac`, `parse_arp`, `normalize_mac`, and `shell_quote`. |
-| `state.rs` | `State`, `RadioRecord`, `UrlRecord`, `timestamp`, `backup_stamp`, `ensure_dir`, `backups_dir`, state load/save/validation, and the `State::begin` and `clear_install_fields` methods. |
-| `install.rs` | Orchestration: `install`, `check`, `status`, `uninstall`, `restore_url`, the panel profile guard step, their report types, `REBOOT_TIMEOUT`, and the reboot verification helpers (`reboot_timeout`, `reboot_changed`). |
+| `ssh.rs` | `SshClient`: run a command, wait for a login, reboot. `DropbearRun`: which run of Dropbear answers. Also `SshTarget`, `ssh_command`, `ssh_command_line`, `host_key_fingerprint`, `default_ipv4`, `find_ips_by_mac`, `parse_arp`, `normalize_mac`, and `shell_quote`. |
+| `state.rs` | `State`, `RadioRecord`, `UrlRecord`, `timestamp`, `backup_stamp`, `ensure_dir`, `backups_dir`, state load/save/validation, and the `State::begin`, `is_installed` and `clear_install_fields` methods. |
+| `install.rs` | Orchestration: `install`, `check`, `status`, `uninstall`, `restore_url`, their report types, and the panel scripts. `install/simulation.rs` has the tests that run whole installs. |
 
 The `kenwood` submodule is pinned at commit
-`53406db529f73dcc41e872519683f5dbc8654e74` and supplies the crates for the
+`a47b682d784a556ebc1b4607e78de62bedd300f2` and supplies the crates for the
 radio: `kenwood-tmd750` (the radio on USB, its settings and Wi-Fi networks,
 backups), `tmd750-panel` (panel paths, units and profile guard), `cli-console`
 (output and exit codes), and for tests `tmd750-emu` and `tmd750-fw`. Where the
@@ -66,96 +67,112 @@ Preflight
   settings and the Wi-Fi networks, and hands them to a closure while the radio
   waits. The closure makes the `Plan`; a blocker ends the session with nothing
   written. Otherwise it stores the networks, the settings, and the payload in
-  that copy of the memory, and saves the state with the original URL. Then the
-  library saves what it read as a `.d750` backup, writes the changed pages,
-  verifies them, and ends the session. The radio starts again. If the call fails
-  before anything was written, the earlier state file comes back.
+  that copy of the memory, and saves the state with the original URL and the
+  radio's serial number. Then the library saves what it read as a `.d750`
+  backup, writes the changed pages, verifies them, and ends the session. The
+  radio starts again. If the call fails before anything was written, the earlier
+  state file comes back.
 - **WaitForRadio.** The server records the peer address of the first `/x` or
   `/p` request as the radio IP. The wait is bounded by `timeout_seconds`
-  (default 120). On timeout the installer attempts a best-effort URL restore,
-  keeps the state and backups, and reports the state and backup paths.
+  (default 120). On timeout the error lists what to check: WLAN and its
+  password, the network, `--laptop-ip`, and the firewall.
 - **CommandChannel.** The radio fetches `/p` and runs the command loop. The
   installer sends one command at a time and waits for `/out` with an exit
   marker.
 - **InstallOverlay.** Verify root, the `wget` post mode (`--post-file` or
   `--post-data`), the `/etc` overlay (`upperdir=/mnt/upper`), and free space,
-  and record the WLAN MAC and system version. Back up existing p19 files
-  (including the wants symlink) under
-  `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/` on the radio, verify
-  each copy, and record that path in the state. Download the bundle through
-  temporary files, set modes, create symlinks, verify SHA-256 against the
-  manifest, and check `dropbear -V` and `ld-linux-armhf.so.3 --list`. Write the
-  public key, edit `/etc/passwd` root's home to `/etc/dropbear/home`, copy
-  `/etc/shadow` and `/etc/ld.so.cache` only if p19 has none, write the unit,
-  wants symlink, drop-in, and `armhf.conf`. Reload systemd, stop
-  `dropbear.service`, kill any remaining `dropbear` process, start
-  `dropbear.service`, and check `is-active`, the host key, and the `MainPID`
-  process. Stopping the service and killing a stray process ensures a changed
-  port or host key takes effect. With `--host-key generate`, remove an existing
-  bundled host key (a unique generated key is preserved); with
-  `--host-key bundle`, overwrite it with the bundled key. The installer also
-  wraps the `ex5240-Head_main` launch in `/etc/profile.d/ex5240-head.sh` in a
-  running-instance check, verifies the script with `sh -n`, and reads it back.
-  The state is saved after each mutating step.
-- **VerifySsh.** Remove the dedicated `known_hosts` file, wait for SSH on the
-  radio IP and optional `--radio-ip`, run
-  `ssh -i <key> root@<host> 'id; uname -a'` and expect `uid=0(root)`, record the
-  verified IPv4 address in the state, capture the host key fingerprint, and
-  send `__quit__` to end the command loop.
+  and record the WLAN MAC and system version. When the state is that of a radio
+  with another MAC, keep it in `radio-<MAC>/` and begin one for this radio.
+  Record `/etc/passwd` and the panel profile in the state before the first
+  change. While a file has the installer's edit, the earlier record stays;
+  without one, the panel profile is recorded without the guard, and
+  `/etc/passwd` is not. Download the bundle through temporary files, set modes,
+  create symlinks, verify SHA-256 against the manifest, and check `dropbear -V`
+  and `ld-linux-armhf.so.3 --list`. Write the public key, edit `/etc/passwd`
+  root's home to `/etc/dropbear/home`, copy `/etc/shadow` and `/etc/ld.so.cache`
+  only if p19 has none, write the unit, wants symlink, drop-in, and
+  `armhf.conf`. Reload systemd, stop `dropbear.service`, kill any remaining
+  `dropbear` process, start `dropbear.service`, and check `is-active`, the host
+  key, and the `MainPID` process. Stopping the service and killing a stray
+  process ensures a changed port or host key takes effect. With
+  `--host-key generate`, remove an existing bundled host key (a unique generated
+  key is preserved); with `--host-key bundle`, overwrite it with the bundled
+  key. The installer also puts a line in front of
+  `/etc/profile.d/ex5240-head.sh` that ends the script once a panel program has
+  started, verifies the script with `sh -n`, and reads it back. Each script ends
+  at the first command that fails, a download for example. The state is saved
+  after each mutating step, and names the installed files before the first one
+  is written.
+- **VerifySsh.** Remove the dedicated `known_hosts` file, wait up to 15 seconds
+  for a login as root on the radio IP and optional `--radio-ip`, run
+  `id; uname -a`, record the verified IPv4 address in the state, capture the
+  host key fingerprint, and send `__quit__` to end the command loop.
 - **RestoreUrl.** `radio::restore` writes the original URL to the profile and
   the number that the state names, in one programming session with a backup of
-  its own, and drops the payload from the state. Skipped when `restore_url` is
-  false or `--keep-url` is set.
+  its own, and drops the payload from the state. It refuses a radio with another
+  serial number than the recorded one. A plain URL in the place of the payload
+  is not from an install: it stays, and the state takes it for the original one.
+  A failure is a warning, because SSH works. The installer tries once more,
+  unless the library's error says `needs_power_cycle`. If the URL is still not
+  back, VerifyReboot is skipped, and the exit code is 1. RestoreUrl is skipped
+  when `restore_url` is false or `--keep-url` is set.
 - **VerifyReboot.** Unless `verify_reboot` is false or `--no-reboot` is set,
-  wait for SSH on the verified target, read the Dropbear main PID with
-  `systemctl show -p MainPID --value dropbear.service`, run `systemctl reboot`,
-  and wait for SSH on the pre-reboot host, the radio IP from the HTTP request,
-  the ARP table by the radio's WLAN MAC (refreshed on each pass), `--radio-ip`,
-  and mDNS `stm32mp1-ex5240.local`. The wait lasts at least `REBOOT_TIMEOUT`
-  (600 seconds, 10 minutes), or longer when `timeout_seconds` is larger. Accept
-  a changed Dropbear main PID or an observed down and up transition; when the
-  pre-reboot PID cannot be read, require the down and up transition. If SSH is
-  not ready before the reboot, the installer logs the condition and reboots
-  anyway. A reported reboot-command error is logged and the wait continues.
-  `QuickBoot` resume preserves the kernel boot ID and uptime but resets PIDs,
-  so the Dropbear main PID is the restart marker. The radio's `QuickBoot`
-  shutdown does not happen every time and may leave the radio off; the
-  installer tells the user to wait for the microphone LEDs to turn off and then
-  press power. After SSH returns, verify `id; uname -a` contains
-  `uid=0(root)`. The verified address is used for the state, summary,
-  `InstallReport`, and printed SSH command. A state-save failure after a
-  successful reboot is a warning.
+  wait for SSH, note which run of Dropbear answers (`DropbearRun`: main PID,
+  start time, and boot ID), run `systemctl reboot`, and wait until another run
+  answers on the pre-reboot host, the recorded IP, the ARP table by the radio's
+  WLAN MAC (refreshed on each pass), `--radio-ip`, or mDNS
+  `stm32mp1-ex5240.local`. Each wait lasts at least `REBOOT_TIMEOUT` (600
+  seconds, 10 minutes), or longer when `timeout_seconds` is larger. If SSH does
+  not answer before the reboot, there is nothing to compare, and the radio is
+  not rebooted. An error of the reboot command is logged, and the command is
+  sent again while the same run still answers. `QuickBoot` resume preserves the
+  kernel boot ID and uptime but resets PIDs. The radio's `QuickBoot` shutdown
+  does not happen every time and may leave the radio off; the installer tells
+  the user to wait for the microphone LEDs to turn off and then press power. The
+  address at which the other run answers is used for the state, summary,
+  `InstallReport`, and printed SSH command. A failure here is a warning, and the
+  exit code is 1.
 
 Failure handling:
 
-- Any failure after PrepareRadio attempts a best-effort URL restore. The
-  state is saved after each mutating step.
-- When PrepareRadio itself fails after a write, the radio is left alone, and the
-  installer names `restore-url`.
+- Any failure after PrepareRadio restores the URL, also a stop. The state is
+  saved after each mutating step.
+- When PrepareRadio itself fails after a write, the radio is left alone.
+- As long as the radio can hold the payload, `Stop::left_to_do` has the steps
+  that take it out: turn the radio off and on, turn WLAN off, run `restore-url`.
+  `main` prints them when the program ends.
 - The state and backups are kept; the error and the state and backup paths are
   printed.
-- Rerunning `install` is idempotent: it restarts Dropbear, updates the bundle,
-  key, unit, and drop-in, refreshes the `known_hosts` entry, keeps the existing
-  state and backups, and never overwrites the private key. For `status` and
-  `uninstall`, an explicit `--radio-ip` takes precedence over the recorded
-  state IP; `install` also tries it as an SSH candidate.
+- The first Ctrl-C, `SIGTERM` or `SIGHUP` asks for a stop. Every wait looks at
+  it. A call to the radio ends before its first write or goes on to its end
+  (`radio::stoppable`), and an SSH command that changes the panel is not cut
+  off. A second signal ends the program at once.
+- A second `install` restarts Dropbear, updates the bundle, key, unit, and
+  drop-in, refreshes the `known_hosts` entry, and never overwrites the private
+  key. `State::begin` keeps what the first one recorded about the original URL
+  and files.
 - `restore-url` is the RestoreUrl phase alone. When the state names no payload,
   it says so and does not look for the radio.
-- `status` finds the radio, says whether the original URL is back, checks the
-  key, tries SSH, and reports the Dropbear service state (`active`, `inactive`,
-  `failed`, `activating`, and so on) when reachable. It reads the radio's memory
-  only when the state names a payload. It uses the recorded key path and SSH
-  port unless overridden, falls back to the ARP table by the recorded MAC when
-  no IP is known, and exits 0 only when the radio is found and SSH succeeds.
-- `uninstall` removes the installed files, unit, drop-in, and wants link
-  (restoring a prior wants link from the p19 backup), restores `/etc/passwd`
-  from the backup, removes `/etc/shadow` and `/etc/ld.so.cache` if the install
-  added them (otherwise restores them from the p19 backup), and stops Dropbear
-  last with `systemctl --no-block stop`. It saves the cleanup state, removes the
-  dedicated `known_hosts` file when SSH cleanup succeeds, restores the URL when
-  the state names a payload, and prints the removed paths and passwd result. It
-  finds the radio on USB first, but only when the URL has to be restored. The
-  private key stays.
+- `status` checks the key, tries SSH, and reports the Dropbear service state
+  (`active`, `inactive`, `failed`, `activating`, and so on) when reachable. Then
+  it finds the radio and says whether the original URL is back. It reads the
+  radio's memory only when the state names a payload. It exits 0 only when the
+  radio is found and SSH succeeds.
+- `status` and `uninstall` use the recorded key path and SSH port unless
+  overridden. They try `--radio-ip` only, or else the addresses that the ARP
+  table has for the recorded MAC and then the recorded one, for up to 15
+  seconds. When the state names no installed file, they try SSH only with
+  `--radio-ip`.
+- `uninstall` finds the radio on USB first, but only when the URL has to be
+  restored. Another MAC over SSH than the recorded one ends it with nothing
+  changed, unless `--radio-ip` is given. It removes `/etc/dropbear` without the
+  files in root's home that are not from an install, the unit, the wants link,
+  the drop-in, `armhf.conf`, and the copies that the state names in
+  `added_files`. It takes the installer's edits out of `/etc/passwd` and the
+  panel profile (`restore_passwd`, `unguard_head_profile`) and stops Dropbear
+  last with `systemctl --no-block stop`. Then it saves the state, removes the
+  dedicated `known_hosts` file, restores the URL, also when the SSH part failed,
+  and prints what it did and what stays.
 
 ## Programming sessions
 
@@ -164,9 +181,17 @@ while WLAN is on. So a command starts no session that it does not need:
 
 | Command | Sessions |
 | --- | --- |
-| `install` | 2; 1 with `--keep-url` |
+| `install` | 4; 2 with `--keep-url`; more when the first try to restore the URL fails |
 | `install --check` | 1 |
-| `restore-url`, `uninstall`, `status` | 1 when the state names a payload, else 0 |
+| `restore-url`, `uninstall` | 2 when the state names a payload, else 0 |
+| `status` | 1 when the state names a payload, else 0 |
+
+With WLAN on, the panel program can crash during a long session. So before one
+that writes, `kenwood-tmd750` turns WLAN off in a session of its own, which
+takes about a second. The long session turns WLAN on again before anything else.
+With WLAN off at the start, an `install` has 3 sessions. At the panel's USB
+port, the library does this before a session that only reads, too, so that
+`install --check` and `status` have one more there.
 
 ## URL payload
 
@@ -193,8 +218,15 @@ The probe URL must start with `http://` or `https://` and is shell-quoted with
 single quotes, with embedded apostrophes escaped. The default probe URL is
 `http://<laptop-ip>:<http-port>/x`, served by the tool. `--probe-url` supplies
 a short trusted HTTPS URL when needed. The payload must be at most 96 printable
-ASCII bytes including the quotes. The library stores such a text only with
-`Change::allow_shell_commands`.
+ASCII bytes including the quotes. `is_payload` recognizes one by its end, from
+`;wget` on, so also one stored by hand without quotes.
+
+The library stores a text of which the radio's shell could run a part only with
+`Change::allow_shell_commands`. `UrlSlot::change` gives this permission to a
+payload alone. So an original URL with a sign such as `;`, `&` or a space could
+not go back: `Plan` blocks the install. A state of version 0.1.1 can name one;
+`radio::restore` then stores the factory URL, so that the payload is gone, and
+returns an error with the original.
 
 The radio's panel program `ex5240-Head_main` passes the URL to `curl` unquoted,
 and `ircddbgatewayd` runs as root and builds `wget -q -O <temp> <URL>` through
@@ -219,16 +251,17 @@ configured port. Endpoints:
 | `/manifest.json` | GET | Bundle manifest with sizes, SHA-256, modes, licenses, and the Dropbear version |
 
 The `/p` script runs in the foreground of the shell `wxShell` spawned, so
-`ircddbgatewayd` waits until the installer sends `__quit__`. The loop is
-bounded to 300 iterations, runs in a private temporary directory with
-`umask 077`, and uses `--post-file` when supported or `--post-data` otherwise.
-Each command's output is appended with `__exit__=<status>` and posted to
-`/out`. The server keeps the last 1 MiB of `/out`, preserving the trailing
-exit marker, and ignores output when no command is in flight. The `/cmd`
-long-poll returns an empty body when no command is queued; the script skips
-empty responses and sleeps. The server records the peer address of the first
-`/x` or `/p` request as the radio's IP. Shutdown joins request threads with a
-bounded timeout so a stalled client cannot block it.
+`ircddbgatewayd` waits until the installer sends `__quit__`. The loop is bounded
+to 300 iterations, runs in a private temporary directory with `umask 077`, and
+uses `--post-file` when supported or `--post-data` otherwise. After each command
+it runs `sync`, because the radio cuts the power of the panel whenever it starts
+again. Then it appends `__exit__=<status>` to the output and posts that to
+`/out`. The server keeps the last 1 MiB of `/out`, preserving the trailing exit
+marker, and ignores output when no command is in flight. The `/cmd` long-poll
+returns an empty body when no command is queued; the script skips empty
+responses and sleeps. The server records the peer address of the first `/x` or
+`/p` request as the radio's IP. Shutdown joins request threads with a bounded
+timeout so a stalled client cannot block it.
 
 ## p19 layout
 
@@ -254,7 +287,7 @@ and settings of the main unit. The p19 layout:
 | `/etc/dropbear/authorized_keys` | 600 | parity with the verified p19 |
 | `/etc/dropbear/dropbear_ed25519_host_key` | 600 | generated by `dropbear -R` if missing, or the bundled key in bundle mode |
 | `/etc/passwd` | 644 | root's home changed to `/etc/dropbear/home` |
-| `/etc/profile.d/ex5240-head.sh` | 755 | `ex5240-Head_main` launch guarded against a second instance |
+| `/etc/profile.d/ex5240-head.sh` | 755 | Script that starts `ex5240-Head_main`, guarded against a second run |
 | `/etc/shadow` | 400 | p19 copy persists; an existing one is left alone |
 | `/etc/systemd/system/dropbear.service` | 644 | unit |
 | `/etc/systemd/system/multi-user.target.wants/dropbear.service` | symlink | -> `/etc/systemd/system/dropbear.service` |
@@ -344,13 +377,15 @@ image and no firmware key.
 
 `State` (version 2) is stored as JSON in the state directory:
 
-- `installed_at`, `radio` (`RadioRecord`: model, firmware, radio type, IP,
-  MAC), `key_path`, `ssh_port`, `public_key`,
+- `installed_at`, `radio` (`RadioRecord`: model, firmware, radio type, serial
+  number, IP, MAC), `key_path`, `ssh_port`, `public_key`,
 - `url` (`UrlRecord`): `profile` and `number` say where the radio keeps the URL,
-  `original` is the URL from before the install, and `payload` is the temporary
-  one, `null` once the original is back,
-- `other_lists_backup`, `backup_files`, `installed_files`, `p19_backup_dir`,
-  `original_passwd`, `added_files`, `host_key_fingerprint`.
+  `original` is the URL from before the install or one that the user has stored
+  since, and `payload` is the temporary one, `null` once the original is back,
+- `original_passwd` and `original_head_profile`, the two files that an install
+  edits on p19, from before the first one,
+- `other_lists_backup`, `backup_files`, `installed_files`, `added_files`,
+  `host_key_fingerprint`.
 
 `State::path` resolves the state file under the state directory;
 `State::save` validates and writes it through a unique temporary file with
@@ -361,19 +396,23 @@ each mutating install step. `state::timestamp` produces a filename-safe UTC
 timestamp; `state::backup_stamp` adds the process ID and a counter so concurrent
 or same-second runs do not share a backup name. The state directory holds
 `state.json` and the dedicated `known_hosts` used by SSH verification; the
-`backups/` subdirectory holds the `.d750` backups. The p19 file backups live
-only on the radio under `/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`;
-the state records that path in `p19_backup_dir`.
+`backups/` subdirectory holds the `.d750` backups, and a `radio-<MAC>/`
+subdirectory the `state.json` of an earlier radio. Nothing is backed up on the
+radio: p19 has 50 MiB, and the overlay leaves the firmware's own files in the
+system partition as they are.
 
 ## Tests
 
 - Unit tests live beside the modules in `src/` (`bundle`, `cli`, `config`,
   `error`, `install`, `key`, `main`, `overlay`, `plan`, `radio`, `server`,
-  `shell`, `ssh`, `state`, `url`).
+  `shell`, `ssh`, `state`, `stop`, `url`).
+- `src/install/simulation.rs` runs whole installs and uninstalls on Unix. It
+  joins the simulated radio of `src/radio/fake.rs` to the shell of the computer,
+  which runs the installer's scripts in a temporary directory.
 - Integration tests in `tests/`: `cli.rs` (command line, config commands, help,
-  exit codes, no radio when the URL is back), `url.rs` (payload), `overlay.rs`
-  (passwd edit, panel profile guard, unit, drop-in, paths, modes), `server.rs`
-  (HTTP endpoints, command queue, and shell helpers), `emulator.rs`
+  exit codes, signals, no radio when the URL is back), `url.rs` (payload),
+  `overlay.rs` (passwd edit, panel profile guard, unit, drop-in, paths, modes),
+  `server.rs` (HTTP endpoints, command queue, and shell helpers), `emulator.rs`
   (`#[ignore]`, `check`, `prepare`, `restore`, and `read_url` with the main
   unit's firmware 1.02 and 1.03), and `systemd.rs` (`#[ignore]`, p19 overlay
   from the repository bundle and the v1.03 root filesystem check). The full

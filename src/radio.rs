@@ -1,5 +1,9 @@
-//! What the installer does with the radio, in at most one programming session a
-//! call.
+//! What the installer does with the radio, in one programming session a call.
+//!
+//! A call that writes while WLAN is on has a short session before it, in which
+//! the library turns WLAN off, because the panel can crash in a long session
+//! otherwise. The next session turns it on again first. At the panel's USB port,
+//! a call that reads has one too.
 //!
 //! The radio stops receiving for a session, which reads its memory in about half
 //! a minute, and starts again afterwards. The library saves a backup before it
@@ -8,7 +12,9 @@
 //! All calls but [`find`] take a radio on any [`ControlHost`], so that the tests
 //! make the same calls to the radio's firmware in an emulator.
 
+use std::convert::Infallible;
 use std::fs;
+use std::future::pending;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,7 +30,11 @@ use crate::error::{Error, Result};
 use crate::key::SshKey;
 use crate::plan::Plan;
 use crate::state::{self, State, UrlRecord};
-use crate::url::{UrlSlot, factory_url, is_payload};
+use crate::stop::Stop;
+use crate::url::{UrlSlot, factory_url, is_payload, runs_commands};
+
+#[cfg(test)]
+pub(crate) mod fake;
 
 /// How long [`find`] waits for a radio that was just turned on.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -34,8 +44,8 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct Changes {
     /// What the user should know, a line each.
     pub notes: Vec<String>,
-    /// The file with what the radio held before. `None` when it held all of it
-    /// already.
+    /// The file with what the radio held before. `None` when nothing had to be
+    /// written.
     pub backup: Option<PathBuf>,
 }
 
@@ -45,7 +55,7 @@ impl Changes {
     pub fn lines(&self) -> Vec<String> {
         let mut lines = self.notes.clone();
         lines.push(self.backup.as_ref().map_or_else(
-            || "The radio held all of it already, so nothing was written".to_owned(),
+            || "Nothing had to be written to the radio".to_owned(),
             |file| format!("Backup: {}", file.display()),
         ));
         lines
@@ -56,15 +66,52 @@ impl Changes {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Find`] when it is not connected, and [`Error::Radio`] when it
-/// does not answer.
-pub async fn find(port: Option<&str>) -> Result<(TmD750, Identity)> {
+/// Returns [`Error::Find`] when it is not connected, [`Error::Radio`] when it does
+/// not answer, and [`Error::Stopped`] after a stop.
+pub async fn find(port: Option<&str>, stop: &Stop) -> Result<(TmD750, Identity)> {
     let mut radio = port.map_or_else(TmD750::find, TmD750::at)?;
-    let identity = radio.wait_until_ready(READY_TIMEOUT).await?;
+    let wait = async |radio: &mut TmD750| Ok(radio.wait_until_ready(READY_TIMEOUT).await?);
+    let identity = stoppable(&mut radio, stop, wait).await?;
     Ok((radio, identity))
 }
 
-/// Read what an install with `config` would change. Nothing is written.
+/// Make one call to the radio, which `stop` ends as long as nothing is written.
+///
+/// A call that has begun to write goes on to its end. In both cases the radio
+/// leaves programming mode.
+///
+/// # Errors
+///
+/// Returns [`Error::Stopped`] when `stop` has ended the call, and else the errors
+/// of `call`.
+pub(crate) async fn stoppable<H: ControlHost, T>(
+    radio: &mut TmD750<H>,
+    stop: &Stop,
+    call: impl AsyncFnOnce(&mut TmD750<H>) -> Result<T>,
+) -> Result<T> {
+    stop.check()?;
+    let handle = radio.stop_handle();
+    let watch = async {
+        stop.asked().await;
+        handle.stop();
+        pending::<Infallible>().await
+    };
+    let result = tokio::select! {
+        biased;
+        result = call(radio) => result,
+        never = watch => match never {},
+    };
+    // A stop that came too late for this call is not meant for the next one.
+    let _taken = tokio::time::timeout(Duration::ZERO, handle.stopped()).await;
+    match result {
+        Err(Error::Radio(error)) if matches!(error.failure(), Failure::Stopped) => {
+            stop.check().and(Err(error.into()))
+        }
+        result => result,
+    }
+}
+
+/// Read what an install with `config` would change, and change none of it.
 ///
 /// # Errors
 ///
@@ -99,6 +146,7 @@ pub async fn prepare<H: ControlHost>(
     let backup = new_backup(&config.state_dir, "install")?;
     let preparation = Preparation {
         config: config.clone(),
+        serial_number: serial_number(radio).await?,
         key: key.clone(),
         payload: payload.to_owned(),
         previous: previous.clone(),
@@ -125,33 +173,71 @@ pub async fn prepare<H: ControlHost>(
     Ok((state, Changes { notes, backup }))
 }
 
-/// Put the original URL of `state` back, and save that it is.
+/// Put the original URL of `state` back in the place of the payload, and save that
+/// it is.
+///
+/// A plain URL in that place is not from an install. It stays, and counts as the
+/// original one from then on.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Value`] when the radio does not take the URL, [`Error::Radio`]
-/// when the call failed, and the errors of [`State::save`].
+/// Returns [`Error::OtherRadio`] when the radio has another serial number than the
+/// one of `state`, [`Error::Value`] when it does not take the URL, [`Error::Radio`]
+/// when the call failed, and the errors of [`State::save`]. Returns [`Error::Url`]
+/// when the radio's shell can run a part of the original URL: the factory URL has
+/// taken the place of the payload then, and counts as the original one.
 pub async fn restore<H: ControlHost>(
     radio: &mut TmD750<H>,
     state: &mut State,
     state_dir: &Path,
 ) -> Result<Changes> {
+    if let Some(known) = &state.radio.serial_number
+        && serial_number(radio).await?.as_ref() != Some(known)
+    {
+        return Err(Error::OtherRadio(format!(
+            "the radio at {} is not the one of this state: it has another serial number",
+            radio.endpoint()
+        )));
+    }
+    let (slot, original) = (state.url.slot, state.url.put_back()?);
     let backup = new_backup(state_dir, "restore")?;
     let report = radio
-        .change_settings(&backup, [state.url.put_back()?])
+        .change_memory(&backup, move |memory| {
+            let held = slot.read(&Settings::new(memory.clone())?);
+            // A payload runs commands, and so does what is left of one.
+            let other = held
+                .ok()
+                .filter(|url| !url.is_empty() && !runs_commands(url));
+            if other.is_none() {
+                memory.change_settings([original])?;
+            }
+            Ok(other)
+        })
         .await?;
     let mut notes = texts_of(report.changed());
     let backup = report.backup_file().map(Path::to_owned);
+    let other = report.into_value();
+    if let Some(held) = other.filter(|held| *held != state.url.original) {
+        notes.push(format!(
+            "The {slot} is {held}, which is not from an install, so it stays. Before the install it was {}",
+            state.url.original
+        ));
+        state.url.original = held;
+    }
+    let refused = state.url.refused();
     if let Some(others) = state.other_lists_backup.take() {
         notes.push(format!(
             "Three other host lists may still hold the text of version 0.1.1, which has no effect there. Their old URLs are in {others}"
         ));
     }
+    if refused.is_some() {
+        factory_url().clone_into(&mut state.url.original);
+    }
     state.url.payload = None;
     let saved = backup.iter().map(|file| file.display().to_string());
     state.backup_files.extend(saved);
     state.save(&State::path(state_dir))?;
-    Ok(Changes { notes, backup })
+    refused.map_or(Ok(Changes { notes, backup }), |text| Err(Error::Url(text)))
 }
 
 /// Read the URL that the radio holds at `slot`.
@@ -164,9 +250,17 @@ pub async fn read_url<H: ControlHost>(radio: &mut TmD750<H>, slot: UrlSlot) -> R
     slot.read(&radio.read_settings().await?)
 }
 
+/// The serial number that the radio tells, or `None` when it tells none.
+async fn serial_number<H: ControlHost>(radio: &mut TmD750<H>) -> Result<Option<String>> {
+    let mut connection = radio.connect().await?;
+    let information = connection.get_serial_information().await.ok();
+    Ok(information.map(|information| information.serial_number().to_owned()))
+}
+
 /// What [`prepare`] works with while the radio waits.
 struct Preparation {
     config: ResolvedConfig,
+    serial_number: Option<String>,
     key: SshKey,
     payload: String,
     previous: Option<State>,
@@ -196,7 +290,10 @@ impl Preparation {
         let known = self.previous.as_ref().map(|state| &state.url);
         let original = match known {
             _ if !is_payload(&held) => held,
-            Some(url) if url.slot == slot => url.original.clone(),
+            Some(url) if url.slot == slot => {
+                notes.extend(url.refused());
+                url.restorable().to_owned()
+            }
             _ => {
                 notes.push(format!(
                     "The {slot} was the text of an install that no state file knows. The factory URL counts as the original one."
@@ -206,6 +303,7 @@ impl Preparation {
         };
         let holds_payload = |slot: UrlSlot| slot.read(&settings).is_ok_and(|url| is_payload(&url));
         if let Some(url) = known.filter(|url| url.slot != slot && holds_payload(url.slot)) {
+            notes.extend(url.refused());
             plan.changes.push(url.put_back()?);
         }
         plan.changes.push(slot.change(&self.payload)?);
@@ -225,6 +323,7 @@ impl Preparation {
             self.config.ssh_port,
             url,
         )?;
+        state.radio.serial_number.clone_from(&self.serial_number);
         state.backup_files.push(self.backup.display().to_string());
         state.save(&State::path(&self.config.state_dir))?;
         Ok((state, notes))
@@ -273,18 +372,45 @@ fn put_state_back(path: &Path, previous: Option<&State>) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
+    use cli_console::Signal;
+    use kenwood_tmd750::protocol::mcp::HeaderCommand;
     use kenwood_tmd750::{Profile, Setting};
     use tempfile::{TempDir, tempdir};
 
+    use super::fake::{Event, FakeRadio};
     use super::*;
     use crate::config::Config;
     use crate::plan::tests::{READY, change, radio_with, resolved};
+    use crate::stop::tests::{SOON, stop_in_a_moment};
 
     const URL: &str = "https://example.com/hosts.txt";
+    /// A URL that the user stores after an install.
+    const URL_BY_HAND: &str = "https://example.net/by-hand.txt";
+    /// A URL of which the shell of the radio runs a part.
+    const COMMAND_URL: &str = "http://example.test/x;reboot";
 
     /// A payload for the server at `port`.
     fn payload(port: u16) -> String {
         crate::url::build_payload(None, [192, 0, 2, 1].into(), port).unwrap()
+    }
+
+    /// A configuration that keeps the state in `dir`.
+    fn config(dir: &TempDir) -> ResolvedConfig {
+        resolved(Config {
+            state_dir: Some(dir.path().to_owned()),
+            ..Config::default()
+        })
+    }
+
+    fn key() -> SshKey {
+        SshKey {
+            private_path: PathBuf::from("/tmp/key"),
+            public_path: PathBuf::from("/tmp/key.pub"),
+            public_key: "ssh-ed25519 AAAA".to_owned(),
+            fingerprint: "SHA256:key".to_owned(),
+        }
     }
 
     /// The memory of a radio that needs no change but the URL, which is [`URL`].
@@ -309,23 +435,243 @@ mod tests {
         port: u16,
         previous: Option<State>,
     ) -> Result<(State, Vec<String>)> {
-        let config = Config {
-            state_dir: Some(dir.path().to_owned()),
-            ..Config::default()
-        };
         let preparation = Preparation {
-            config: resolved(config),
-            key: SshKey {
-                private_path: PathBuf::from("/tmp/key"),
-                public_path: PathBuf::from("/tmp/key.pub"),
-                public_key: "ssh-ed25519 AAAA".to_owned(),
-                fingerprint: "SHA256:key".to_owned(),
-            },
+            config: config(dir),
+            serial_number: None,
+            key: key(),
             payload: payload(port),
             previous,
             backup: PathBuf::from("backup.d750"),
         };
         preparation.apply(memory)
+    }
+
+    /// Make the first install on `radio`, which `stop` can end.
+    async fn prepare_first(
+        radio: &mut TmD750<FakeRadio>,
+        dir: &TempDir,
+        stop: &Stop,
+    ) -> Result<(State, Changes)> {
+        let (config, key, payload) = (config(dir), key(), payload(8000));
+        let call = async |radio: &mut TmD750<FakeRadio>| {
+            prepare(radio, &config, &key, &payload, None).await
+        };
+        stoppable(radio, stop, call).await
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_for_a_silent_radio() {
+        let fake = FakeRadio::holding(ready_radio());
+        fake.expect(Event::Mute);
+        let start = Instant::now();
+        let wait =
+            async |radio: &mut TmD750<FakeRadio>| Ok(radio.wait_until_ready(READY_TIMEOUT).await?);
+        let result = stoppable(&mut fake.connect(), &stop_in_a_moment(), wait).await;
+        assert!(
+            matches!(result, Err(Error::Stopped(Signal::Interrupt))),
+            "it was stopped: {result:?}"
+        );
+        assert!(start.elapsed() < SOON, "soon: {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_first_write_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let stop = Stop::default();
+        fake.expect(Event::CtrlC(HeaderCommand::Read, stop.clone()));
+        let result = prepare_first(&mut radio, &dir, &stop).await;
+        assert!(
+            matches!(result, Err(Error::Stopped(Signal::Interrupt))),
+            "it was stopped: {result:?}"
+        );
+        assert!(fake.memory() == ready_radio(), "the radio is as it was");
+        assert!(!State::path(dir.path()).exists(), "no state");
+        fake.calm();
+        let read = radio.read_settings().await;
+        assert!(read.is_ok(), "the stop is not for the next call: {read:?}");
+    }
+
+    /// The first write turns WLAN off for the long session that follows.
+    #[tokio::test]
+    async fn a_stop_while_wlan_is_turned_off_leaves_it_on() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let stop = Stop::default();
+        fake.expect(Event::CtrlC(HeaderCommand::Write, stop.clone()));
+        let result = prepare_first(&mut radio, &dir, &stop).await;
+        assert!(
+            matches!(result, Err(Error::Stopped(Signal::Interrupt))),
+            "it was stopped: {result:?}"
+        );
+        assert_eq!(fake.sessions(), 2, "the second one turns WLAN on again");
+        assert!(fake.memory() == ready_radio(), "the radio is as it was");
+        assert!(!State::path(dir.path()).exists(), "no state");
+    }
+
+    #[tokio::test]
+    async fn a_radio_with_wlan_on_needs_these_sessions() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let _plan = check(&mut radio, &config(&dir)).await.unwrap();
+        let checked = fake.sessions();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        let installed = fake.sessions();
+        let _changes = restore(&mut radio, &mut state, dir.path()).await.unwrap();
+        let sessions = [checked, installed - checked, fake.sessions() - installed];
+        assert_eq!(sessions, [1, 2, 2], "a check, an install and a restore");
+        assert!(fake.memory() == ready_radio(), "the radio is as it was");
+    }
+
+    #[tokio::test]
+    async fn a_stop_after_the_first_write_comes_too_late_for_the_call() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let stop = Stop::default();
+        let written = payload(8000)[..16].to_owned();
+        fake.expect(Event::CtrlCAtText(written, stop.clone()));
+        let (mut state, _changes) = prepare_first(&mut radio, &dir, &stop).await.unwrap();
+        assert!(stop.check().is_err(), "the stop came");
+        let slot = state.url.slot;
+        assert_eq!(fake.url(slot), payload(8000), "the call has its result");
+        fake.calm();
+        let _changes = restore(&mut radio, &mut state, dir.path()).await.unwrap();
+        assert_eq!(fake.url(slot), URL, "the stop is not for the next call");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_radio_that_falls_silent_in_a_session_takes_its_url_after_a_power_cycle() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        fake.expect(Event::MuteInProgrammingMode);
+        let result = restore(&mut radio, &mut state, dir.path()).await;
+        assert!(
+            matches!(&result, Err(Error::Radio(error)) if error.needs_power_cycle()),
+            "another attempt has no use: {result:?}"
+        );
+        assert_eq!(fake.opened_when_stuck(), 0, "the call ends at once");
+        assert_eq!(state.url.payload, Some(payload(8000)), "it is still there");
+        fake.power_cycle();
+        let _changes = restore(&mut radio, &mut state, dir.path()).await.unwrap();
+        assert_eq!(fake.url(state.url.slot), URL, "the original URL");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_port_in_use_begins_no_session_and_needs_no_power_cycle() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        fake.expect(Event::PortInUse(usize::MAX));
+        let result = restore(&mut radio, &mut state, dir.path()).await;
+        assert!(
+            matches!(&result, Err(Error::Radio(error)) if !error.needs_power_cycle()),
+            "another attempt can work: {result:?}"
+        );
+        assert_eq!(fake.sessions(), 2, "the sessions of the install only");
+    }
+
+    #[test]
+    fn a_later_install_replaces_an_original_url_that_runs_commands() {
+        let dir = tempdir().unwrap();
+        let mut memory = ready_radio();
+        let (mut first, _notes) = apply(&dir, &mut memory, 8000, None).unwrap();
+        first.url.original = COMMAND_URL.to_owned();
+        let (second, notes) = apply(&dir, &mut memory, 9000, Some(first)).unwrap();
+        assert_eq!(second.url.original, factory_url(), "the factory URL");
+        assert!(
+            matches!(notes.as_slice(), [note] if note.contains(COMMAND_URL)),
+            "the user is told: {notes:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_original_url_that_runs_commands_is_an_error_without_a_payload_left() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        state.url.original = COMMAND_URL.to_owned();
+        let result = restore(&mut radio, &mut state, dir.path()).await;
+        assert!(
+            matches!(&result, Err(Error::Url(text)) if text.contains(COMMAND_URL)),
+            "the user is told: {result:?}"
+        );
+        assert_eq!(fake.url(state.url.slot), factory_url(), "the factory URL");
+        assert_eq!(state.url.payload, None, "nothing is left to restore");
+        let saved = State::load(&State::path(dir.path())).unwrap();
+        assert_eq!(saved, state, "the state says so, too");
+    }
+
+    /// Store `url` in the place of the payload of `state`, without the installer.
+    async fn store_by_hand(radio: &mut TmD750<FakeRadio>, dir: &TempDir, state: &State, url: &str) {
+        let change = state.url.slot.change(url).unwrap();
+        let change = change.allow_shell_commands();
+        let backup = dir.path().join("by-hand.d750");
+        let _report = radio.change_settings(&backup, [change]).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_url_that_is_not_from_an_install_stays() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        store_by_hand(&mut radio, &dir, &state, URL_BY_HAND).await;
+        let changes = restore(&mut radio, &mut state, dir.path()).await.unwrap();
+        assert_eq!(fake.url(state.url.slot), URL_BY_HAND, "it is still there");
+        assert_eq!(changes.backup, None, "nothing was written");
+        assert!(
+            matches!(changes.notes.as_slice(), [note] if note.contains(URL_BY_HAND)),
+            "the user is told: {changes:?}"
+        );
+        assert_eq!(state.url.payload, None, "nothing is left to restore");
+        assert_eq!(state.url.original, URL_BY_HAND, "as at a later install");
+        let saved = State::load(&State::path(dir.path())).unwrap();
+        assert_eq!(saved, state, "the state says so, too");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_left_of_a_payload_is_replaced() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        let cut_off = format!("{}{}", &payload(8000)[..16], &URL[16..]);
+        store_by_hand(&mut radio, &dir, &state, &cut_off).await;
+        let _changes = restore(&mut radio, &mut state, dir.path()).await.unwrap();
+        assert_eq!(fake.url(state.url.slot), URL, "the original URL");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_leaves_another_radio_alone() {
+        let dir = tempdir().unwrap();
+        let fake = FakeRadio::holding(ready_radio());
+        let mut radio = fake.connect();
+        let prepared = prepare_first(&mut radio, &dir, &Stop::default()).await;
+        let (mut state, _changes) = prepared.unwrap();
+        let known = state.radio.serial_number.replace("B7654321".to_owned());
+        assert_eq!(known.as_deref(), Some("A1234567"), "which radio it is");
+        let (before, sessions) = (state.clone(), fake.sessions());
+        let result = restore(&mut radio, &mut state, dir.path()).await;
+        assert!(
+            matches!(result, Err(Error::OtherRadio(_))),
+            "it has another serial number: {result:?}"
+        );
+        assert_eq!(fake.sessions(), sessions, "it did not stop receiving");
+        assert_eq!(state, before, "the payload is still on record");
     }
 
     #[test]
@@ -420,11 +766,6 @@ mod tests {
             matches!(&result, Err(Error::IoPath { path, .. }) if *path == state_path),
             "the state cannot be saved: {result:?}"
         );
-        fs::remove_dir(&state_path).unwrap();
-
-        let result = apply(&dir, &mut radio_with(READY), 8000, None);
-        assert!(result.is_err(), "the radio takes no empty URL: {result:?}");
-        assert!(!state_path.exists(), "no state");
     }
 
     #[test]

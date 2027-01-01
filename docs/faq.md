@@ -37,27 +37,26 @@ firmware image or any other flash partition.
 
 The SSH server, its libraries, your public key, the systemd unit, the WLAN
 drop-in and the panel profile guard live on p19, which survives reboots and the
-v1.03 firmware update. Run `tmd750-linux uninstall` to remove them and restore
-the original panel profile.
+v1.03 firmware update. Run `tmd750-linux uninstall` to remove them.
 
 ## Why does interactive SSH show panel logs or stop the panel keys?
 
 The factory `/etc/profile.d/ex5240-head.sh` starts `ex5240-Head_main` on every
 login shell. An interactive SSH login therefore starts a second panel program
-that competes with the real one. The installer wraps the launch in a
-running-instance check, so interactive SSH does not start a second instance.
-Rerun `tmd750-linux install` with the updated binary to apply the guard;
-`uninstall` restores the original script.
+that competes with the real one. The installer puts a
+[guard](how-it-works.md#the-panel-profile-guard) in front of that script, which
+ends it once a panel program has started. Run `tmd750-linux install` again to
+replace the guard of an earlier version; `uninstall` takes it out.
 
 ## Will the radio reboot during the install?
 
-Yes, three times: after the settings and the temporary URL are written, after
-the original URL is restored, and for the final reboot verification. The final
-reboot uses QuickBoot: shutdown can take several minutes, the radio may restart
-on its own or stay off, and if it stays off, press the power button after the
-microphone LEDs turn off. The installer waits at least 10 minutes (600 seconds)
-for SSH. Use `--no-reboot` to skip the final reboot and power-cycle the radio
-yourself.
+Yes, five times, or four when WLAN is off before:
+[What happens during the install](getting-started.md#what-happens-during-the-install)
+says when. The final reboot uses QuickBoot: shutdown can take several minutes,
+the radio may restart on its own or stay off, and if it stays off, press the
+power button after the microphone LEDs turn off. The installer waits at least 10
+minutes (600 seconds) for SSH. Use `--no-reboot` to skip the final reboot and
+power-cycle the radio yourself.
 
 ## What do I need on the radio?
 
@@ -93,18 +92,19 @@ The installer installs the matching public key and prints the command with
 
 ## Why does SSH ask about the host key on first connect?
 
-The radio generates a new host key on first start, so your computer has not
-seen it before. The installer prints the fingerprint; compare it and type
-`yes`. A reinstall refreshes the dedicated `known_hosts` entry, so a changed
-host key is accepted. See [Security](security.md#the-host-key).
+Each radio generates a host key of its own. The installer keeps it in a
+`known_hosts` file of its own, so your `~/.ssh/known_hosts` does not have it.
+The installer prints the fingerprint; compare it and type `yes`. A reinstall
+refreshes the dedicated `known_hosts` entry, so a changed host key is accepted.
+See [Security](security.md#the-host-key).
 
 ## What is the state directory for?
 
 It stores the state file, `.d750` backups of the radio's settings, and a
 dedicated `known_hosts` file. `status`, `restore-url` and `uninstall` use it.
-The p19 file backups are kept on the radio under
-`/etc/dropbear.backup-<timestamp>-<pid>-<counter>/`, and the state records
-that path. Keep the directory private: a backup can hold your Wi-Fi password.
+The state has the original URL and the
+[original files](recovery.md#the-original-files) of the radio. Keep the
+directory private: a backup can hold your Wi-Fi password.
 The default is the platform data directory; see
 [Configuration](configuration.md#file-locations).
 
@@ -117,11 +117,23 @@ computer whenever it downloads the reflector list, until you run
 
 ## What if the install fails halfway?
 
-The installer tries to restore the original URL, keeps the state and backups,
-and prints the failing step and recovery commands. Rerun
-`tmd750-linux install`; it reuses your key and updates the installed files. If
-the URL is still temporary, run `tmd750-linux restore-url`. See
-[Recovery](recovery.md).
+The installer says which step failed, restores the original URL, and prints
+where the state and backups are. Run `tmd750-linux install` again when the cause
+is mended. If the URL could not be restored, it prints what is left to do; see
+[Recovery](recovery.md#restore-the-reflector-hosts-url).
+
+## Can I stop the installer?
+
+Yes, with Ctrl-C. It finishes a change that has begun, restores the original URL
+and ends. That can take some seconds. A second Ctrl-C ends it at once and leaves
+the temporary URL in the radio; it then says how to restore the original one.
+
+## Can I install a second time?
+
+Yes, for example to update the installed files or to change the SSH port. The
+installer keeps its record of the original URL and files, so `uninstall` still
+works. Do not delete the state directory. See
+[How it works](how-it-works.md#a-second-install).
 
 ## Can I change the SSH port?
 
@@ -154,13 +166,11 @@ installer pick the default route address.
 
 ## What happens if the radio's IP address changes?
 
-Use the new address with `ssh` and `status --radio-ip`. For `status` and
-`uninstall`, an explicit `--radio-ip` takes precedence over the address
-recorded in the state file; `install` also tries it as an SSH candidate. The
-installer also looks up the radio by its WLAN MAC in the ARP table and by the
-mDNS name `stm32mp1-ex5240.local` after a reboot, and uses the verified
-address in the summary and SSH command. Reserve a DHCP lease to keep the
-address stable.
+Use the other address with `ssh`. `status` and `uninstall` look for the radio by
+its WLAN MAC address in the ARP table of your computer, then at the address in
+the state file; with `--radio-ip` they try only that one. After a reboot, the
+installer also tries the mDNS name `stm32mp1-ex5240.local`. Reserve a DHCP lease
+to keep the address stable.
 
 ## Is the local HTTP channel secure?
 
@@ -189,14 +199,11 @@ Connect the radio by USB and run:
 tmd750-linux uninstall
 ```
 
-It removes the installed files, restores `/etc/passwd` and the URL, prints the
-removed paths and passwd result, removes the state `known_hosts` file when SSH
-cleanup succeeds, and stops Dropbear last. It saves the cleanup state before
-restoring the URL. Your private key stays on your computer. Manual steps are
-in [Recovery](recovery.md#uninstall). On a radio that was already modified
-before the installer ran, the saved passwd is the already-edited file, so
-root's home stays `/etc/dropbear/home`; the pre-install `armhf.conf`, if any,
-is in the `/etc/dropbear.backup-*` directory on the radio.
+It removes the installed files, takes its edits out of `/etc/passwd` and the
+panel profile, restores the URL, and prints what it did and what stays: some
+settings, the backups, your private key and the state. When it cannot log in, it
+exits with 1; run it again once SSH works. Details and manual steps are in
+[Recovery](recovery.md#uninstall).
 
 ## Can I recover the radio without SSH?
 

@@ -6,9 +6,9 @@ Instructions for agents and contributors working in `tmd750-linux`.
 
 Use the local reference pack at `.rust-reference/`. Read its `AGENTS.md`,
 `docs/rust-expectations.md`, `docs/documentation.md`, and
-`docs/commits-and-releases.md` before changing Rust code or project documentation.
-Consult the full local guides through `.rust-reference/references/README.md` for
-the relevant details.
+`docs/commits-and-releases.md` before changing Rust code or project
+documentation. Consult the full local guides through
+`.rust-reference/references/README.md` for the relevant details.
 
 Explicit user instructions and this project's applicable instructions take
 precedence over the reference defaults. Follow this project's toolchain, MSRV,
@@ -33,16 +33,16 @@ login failed:
    preflight checks, the installer steps, the diagnosis decision tree, recovery
    procedures, configuration examples, and verification.
 2. Run `tmd750-linux install` (or `cargo run --release -- install` from a
-   checkout). The installer is idempotent and safe to rerun; it never overwrites
-   the user's private key.
+   checkout). It can run again on the same radio: it keeps its record of the
+   original URL and files, and never overwrites the user's private key.
 3. Diagnose failures with `docs/troubleshooting.md` and recover with
    `docs/recovery.md`. Use `tmd750-linux status` and `tmd750-linux config` to
    inspect the current state and effective configuration.
 4. Report only observed results. `docs/testing.md` has the results of the
-   automated tests, and the README Verified on table a live run of version 0.1
-   on v1.03. No live run on v1.02 is recorded. Do not invent live output,
-   firmware identities, or "verified" claims. Mark anything not observed as
-   inference.
+   automated tests, and the README Verified on table the live runs, all on
+   v1.03. No live run on v1.02 is recorded, and none of a change after the
+   version that a row names. Do not invent live output, firmware identities, or
+   "verified" claims. Mark anything not observed as inference.
 
 ## Project rules
 
@@ -51,7 +51,7 @@ login failed:
   directory holds third-party open-source binaries only (Dropbear and its
   libraries), with licenses in `bundle/LICENSES/`.
 - **The `kenwood` submodule is pinned.** It is a git submodule at commit
-  `53406db529f73dcc41e872519683f5dbc8654e74` (`shallow = true`). Kenwood crate
+  `a47b682d784a556ebc1b4607e78de62bedd300f2` (`shallow = true`). Kenwood crate
   changes go in the `kenwood` repository, not by editing files inside the
   submodule. To update the pin, commit in `kenwood`, then
   `git -C kenwood checkout <commit>` and commit the updated gitlink in this
@@ -71,16 +71,28 @@ login failed:
 - **Install must restore the URL and keep backups.** Before anything is
   written, the original URL is saved in the state with its profile and number,
   and what the radio held in a `.d750` backup. When either cannot be saved,
-  nothing may be written. The installer restores the original
-  URL after a successful install, attempts a best-effort restore on failure,
-  and exposes `restore-url` for manual recovery. Never overwrite the user's
-  private key; an existing key is reused.
+  nothing may be written. The files of the firmware that an install edits on p19
+  are saved in the state before the first change there. Leave no backup on p19,
+  which is small. The original URL goes back at the end of an install,
+  after a failed step and after Ctrl-C. When that fails, the command says what
+  is left to do and exits with 1, and `restore-url` does it later. Never
+  overwrite the user's private key; an existing key is reused.
+- **The first record of a radio stays.** A later install finds the edits of an
+  earlier one in the radio. Never record them as the original URL,
+  `/etc/passwd`, or panel profile.
+- **Only a payload may hold a command.** Outside of tests, `UrlSlot::change`
+  alone calls `Change::allow_shell_commands`, and only for a text that
+  `url::is_payload` recognizes. The panel would run a part of any other such URL
+  as root.
+- **Every wait can be stopped.** Sleep with `Stop::sleep`, and look at the
+  `Stop` in every loop that waits. A write to the radio's memory is finished
+  first.
 - **Only the URL in use is replaced.** That is URL 1 or 2 of the profile in use,
   whichever is selected there. The three fields at `0x51a01`, `0x51b01`, and
   `0x51c01` look like copies of the first, but belong to other host lists. The
   main unit does not hand them to the panel, so a payload there does nothing.
 - **Distinguish hardware checks from installer verification.** The
-  [Verified on table](README.md#verified-on) records a live run on a modified
+  [Verified on table](README.md#verified-on) records live runs on a modified
   radio; the independent USB backup check is in
   [Testing](docs/testing.md#independent-usb-backup). Do not claim live results
   until they are recorded.
@@ -124,17 +136,17 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
 cargo doc --no-deps
-cargo deny check
+cargo deny check -D warnings
 ```
 
 CI also sets `CARGO_BUILD_WARNINGS=deny` and `RUSTDOCFLAGS=-D warnings`, runs
-`cargo test --locked` on Rust 1.99.0 and 1.99.1 on Linux, macOS, and Windows, and
-checks out submodules recursively. The test job sets `RUSTUP_TOOLCHAIN` to the
-matrix version and asserts `rustc --version`, so the `rust-toolchain.toml`
+`cargo test --locked` on Rust 1.99.0 and 1.99.1 on Linux, macOS, and Windows,
+and checks out submodules recursively. The test job sets `RUSTUP_TOOLCHAIN` to
+the matrix version and asserts `rustc --version`, so the `rust-toolchain.toml`
 override does not hide the MSRV run. A separate job runs
-`cargo test --locked --all-features` for the `emulator` feature, and clippy
-runs with `--all-features`. The `.rust-reference` maintenance crate
-keeps its own checks and toolchain; see `.rust-reference/AGENTS.md`. Run
+`cargo test --locked --all-features` for the `emulator` feature, and clippy runs
+with `--all-features`. The `.rust-reference` maintenance crate keeps its own
+checks and toolchain; see `.rust-reference/AGENTS.md`. Run
 `cargo run --locked --manifest-path .rust-reference/tools/reference-maintenance/Cargo.toml -- sync --check`
 when the pack changes.
 
@@ -212,13 +224,17 @@ v1.02:
 3. Verify `systemctl is-active dropbear.service`, `/proc/<pid>/exe`, and the
    loaded libraries.
 4. Reboot with `systemctl reboot` and with a power cycle; verify SSH both
-   times. Verify the boot-ID check rejects a still-running pre-reboot radio.
+   times. Verify that a radio that has not started again does not pass as
+   rebooted.
 5. Verify the radio's settings, WLAN, D-STAR, USB, and display still work.
-6. Verify `status`, `uninstall`, `install` again (idempotency), and
-   `restore-url`. Verify the printed host key fingerprint, `known_hosts`
-   removal on uninstall and refresh on reinstall, `status` inactive mapping,
-   and a reinstall with a changed `--ssh-port` and host-key mode.
-7. Verify the serial console and the host-file injection as recovery paths.
+6. Verify `status`, `install` again, `uninstall`, and `restore-url`. Verify the
+   printed host key fingerprint, `known_hosts` removal on uninstall and refresh
+   on reinstall, `status` inactive mapping, and a reinstall with a changed
+   `--ssh-port` and host-key mode. After two installs, `uninstall` gives
+   `/etc/passwd` and the panel profile their original contents.
+7. Press Ctrl-C while the installer waits for the radio; verify that the
+   original URL is back.
+8. Verify the serial console and the host-file injection as recovery paths.
 
 v1.03:
 
@@ -244,16 +260,16 @@ v1.03:
 | --- | --- | --- |
 | `port` | auto | USB serial port; auto prefers the main unit |
 | `laptop_ip` | default route | IPv4 address the radio reaches |
-| `radio_ip` | from HTTP request | SSH address after install and reboot; an explicit value overrides the recorded state IP |
+| `radio_ip` | automatic | SSH address; `install` tries it after that of the HTTP request, and `status` and `uninstall` try no other |
 | `identity` | `~/.ssh/tmd750-linux_ed25519` | SSH private key to use and install; recorded in state and used by `status` and `uninstall` when not overridden |
 | `probe_url` | `http://<laptop-ip>:<http-port>/x` | first URL in the payload |
 | `http_port` | `0` (ephemeral) | local HTTP server port |
 | `ssh_port` | `22` | Dropbear listen port on the radio; recorded in state and used by `status` and `uninstall` when not overridden |
 | `state_dir` | platform data dir | state and backups |
-| `timeout_seconds` | `120` | wait for the radio and for reboot |
+| `timeout_seconds` | `120` | wait for the radio's HTTP request; for SSH after a restart at least 600 seconds, otherwise at most 15 |
 | `verify_reboot` | `true` | reboot and verify SSH at the end |
 | `restore_url` | `true` | restore the original URL after install |
-| `host_key` | `generate` | `generate` removes any existing Dropbear host key so `dropbear -R` creates a unique key; `bundle` overwrites it with the bundle key |
+| `host_key` | `generate` | `generate` removes the bundled host key if the radio has it, so `dropbear -R` creates a unique one, and keeps any other; `bundle` overwrites it with the bundled key |
 | `verbose` | `false` | print HTTP requests and commands |
 
 Global CLI options: `--config <PATH>` and `-v`/`--verbose`. Commands:
@@ -284,13 +300,16 @@ tmd750-linux/
 │   ├── cli.rs                   # clap definitions
 │   ├── config.rs                # Config, overrides, defaults, TOML
 │   ├── install.rs               # install, status, uninstall, restore-url
+│   ├── install/simulation.rs    # tests of whole installs
 │   ├── plan.rs                  # settings that an install changes, blockers
 │   ├── radio.rs                 # programming sessions: check, prepare, restore
+│   ├── radio/fake.rs            # simulated radio for the tests
+│   ├── stop.rs                  # Ctrl-C and signals: the end of every wait
 │   ├── url.rs                   # payload construction, URL in use
 │   ├── server.rs                # local HTTP server and /p script
 │   ├── shell.rs                 # command channel client
 │   ├── bundle.rs                # embedded bundle, manifest, hashes
-│   ├── overlay.rs               # p19 paths, unit, drop-in, passwd edit
+│   ├── overlay.rs               # p19 paths, unit, drop-in, passwd and guard edits
 │   ├── key.rs                   # SSH key generation and loading
 │   ├── ssh.rs                   # SSH verification, IP and MAC discovery
 │   ├── state.rs                 # state and backup files

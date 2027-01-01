@@ -20,11 +20,12 @@ v1.03 firmware update.
 
 ## Quick start
 
-1. [Back up your settings](docs/getting-started.md#back-up-your-settings).
-2. Turn WLAN (Menu 710) off when it is on; the installer turns it on. With WLAN
+1. [Install the tool](docs/getting-started.md#step-1-install-the-tool).
+2. [Back up your settings](docs/getting-started.md#back-up-your-settings).
+3. Turn WLAN (Menu 710) off when it is on; the installer turns it on. With WLAN
    on, the radio sometimes stops answering while its memory is read. Nothing is
    written then: turn the radio off and on, and run the command again.
-3. Run the installer:
+4. Run the installer:
 
    ```sh
    tmd750-linux install
@@ -32,13 +33,15 @@ v1.03 firmware update.
 
 The installer finds the radio on USB, generates an SSH key on your computer
 and installs Dropbear (a small SSH server) and your public key on the radio.
-It turns WLAN on and fills in
-[the settings](docs/configuration.md#radio-settings) that hold nothing. By
-default it restores the original reflector hosts URL, reboots the radio and
-checks SSH. The radio starts again three times.
+It turns WLAN on, has the panel update its reflector list, sets the USB function
+to `COM+AF In/Out`, and fills in the D-STAR settings that hold nothing.
+[These settings](docs/configuration.md#radio-settings) stay after an uninstall.
+By default it restores the original reflector hosts URL, reboots the radio and
+checks SSH. The radio starts again five times, or four when its WLAN was off.
+Ctrl-C stops the installer; it puts the original URL back first.
 
 `tmd750-linux install --check` prints the planned changes and what blocks an
-install. It writes nothing, but the radio starts again.
+install. It makes none of the changes, but the radio starts again.
 
 The following example illustrates the format of a success message.
 
@@ -46,14 +49,18 @@ The following example illustrates the format of a success message.
 SSH access is ready.
   Private key: /Users/you/.ssh/tmd750-linux_ed25519
   Radio:       root@192.168.1.42
-  Command:     ssh -i ~/.ssh/tmd750-linux_ed25519 root@192.168.1.42
+  Command:     ssh -i /Users/you/.ssh/tmd750-linux_ed25519 root@192.168.1.42
   Host key:    SHA256:...
+  Original URL restored: yes
   Verified after reboot: yes
-  Backups:     ~/Library/Application Support/tmd750-linux/...
+  Backups:     /Users/you/Library/Application Support/tmd750-linux/backups
+  State:       /Users/you/Library/Application Support/tmd750-linux/state.json
+  Uninstall:   tmd750-linux uninstall
 ```
 
 Addresses and paths vary. The private key stays on your computer and is never
-overwritten.
+overwritten. The exit code is 0 only when the URL is restored and the reboot is
+verified, or when you turned these steps off.
 
 ### What you get
 
@@ -77,8 +84,7 @@ overwritten.
 - Menu 650 (DV Gateway Mode) Off.
 - A USB-C cable to the radio's main unit (the panel USB-C port also works).
 - macOS, Linux or Windows with an `ssh` client; Rust 1.99 or newer only when
-  building from source. Linux release binaries need glibc 2.35 or newer and
-  `libudev.so.1` (`libudev1` on Debian and Ubuntu).
+  building from source. Linux release binaries need glibc 2.35 or newer.
 
 The installer writes the p19 overlay, changes D-STAR, WLAN and USB settings, and
 replaces the reflector hosts URL for the time of the install. It does not
@@ -96,7 +102,7 @@ time. The full index is in [docs/README.md](docs/README.md).
 | [How it works](docs/how-it-works.md) | The URL command injection, root command channel, p19 overlay, Dropbear bundle, WLAN drop-in and URL restore |
 | [Configuration](docs/configuration.md) | Every setting, default, CLI flag, environment variable and precedence rule |
 | [Troubleshooting](docs/troubleshooting.md) | Common problems and fixes, from USB detection to SSH login |
-| [Recovery](docs/recovery.md) | Restoring the URL, serial console, p19 backups, `e2fsck`, firmware slots and manual removal |
+| [Recovery](docs/recovery.md) | Restoring the URL, serial console, the original files, `e2fsck`, firmware slots and manual removal |
 | [Firmware](docs/firmware.md) | Firmware 1.02 and 1.03 differences, p19 persistence and verification status |
 | [Security](docs/security.md) | The root command channel, temporary URL, SSH keys, host key and licensing |
 | [FAQ](docs/faq.md) | Short answers to common questions |
@@ -115,6 +121,8 @@ recorded.
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-26 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status` | Install exited 0 and verified SSH after reboot; status reported SSH ok, Dropbear active, and the original URL restored. |
 | 2026-12-28 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install` and `status`, version 0.2.0 | Install exited 0 and verified SSH after reboot; the version 1 state migrated to version 2; status reported SSH ok, Dropbear active, and the original URL restored. |
+| 2027-01-01 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux install --check`, `install` and `status`, over an install of version 0.2.0, with a build that still made a backup on p19 | All exited 0, and SSH was verified after the reboot. The radio started again five times. The new guard replaced the old one, one panel program runs, and the original URL is restored. The radio's settings and channels are as before. |
+| 2027-01-01 | TM-D750, previously modified | 1.03 | macOS 27.3 (Apple silicon) | Live `tmd750-linux uninstall`, `install` after it, `install` ended by Ctrl-C, `restore-url`, `install` over an existing install, and `status` | `uninstall` gave both edited files their original contents. Both complete installs exited 0 and verified SSH after the reboot, in about 200 seconds. Ctrl-C ended with exit code 130 and the original URL back. |
 
 The independent USB backup check and the uninstall detail are in
 [Testing](docs/testing.md).
@@ -149,11 +157,16 @@ cd tmd750-linux
 cargo build --release
 ```
 
-The binary is `target/release/tmd750-linux`. You can also install it with
-`cargo install --git https://github.com/swiftraccoon/tmd750-linux`. Release
-binaries for macOS, Linux and Windows are attached to GitHub Releases. Each
-archive includes `LICENSE`, `LICENSES/` for the bundled Dropbear components,
-and `BUNDLE-README.md`.
+The binary is `target/release/tmd750-linux`. Cargo can also fetch, build and
+install it in one step:
+
+```sh
+cargo install --locked --git https://github.com/swiftraccoon/tmd750-linux tmd750-linux
+```
+
+Release binaries for macOS, Linux and Windows are attached to GitHub Releases.
+Each archive includes `LICENSE`, `LICENSES/` for the bundled Dropbear
+components, and `BUNDLE-README.md`.
 
 ## Disclaimer
 

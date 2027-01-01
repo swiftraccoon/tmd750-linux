@@ -29,6 +29,9 @@ pub struct CommandResult {
 /// otherwise. The `--post-data` fallback is limited by the shell's argument
 /// size and drops NUL bytes; command output should stay below that limit.
 ///
+/// A `sync` before each post stores what the command has changed: the radio cuts
+/// the power of the panel whenever it starts again.
+///
 /// The script runs in a subshell with `umask 077` and a private temporary
 /// directory. `loop_limit` must be greater than zero; `base_url` may have a
 /// trailing slash. `__quit__` is reserved for ending the loop.
@@ -59,6 +62,7 @@ pub fn command_script(base_url: &str, loop_limit: u32) -> String {
     if [ "$(cat "$cmd")" = "__quit__" ]; then break; fi
     if /bin/sh "$cmd" > "$out" 2>&1; then rc=0; else rc=$?; fi
     printf '\n__exit__=%s\n' "$rc" >> "$out"
+    sync
     post || post || true
   done
   exit 0
@@ -98,8 +102,7 @@ pub fn parse_exit_marker(raw: &str) -> (String, Option<i32>) {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Server`] on timeout, when the command loop already quit,
-/// when the server shuts down, or when the command is empty or reserved.
+/// Returns the errors of [`RadioServer::send_command`].
 pub fn run(server: &RadioServer, command: &str, timeout: Duration) -> Result<CommandResult> {
     server.send_command(command, timeout)
 }
@@ -110,9 +113,8 @@ pub fn run(server: &RadioServer, command: &str, timeout: Duration) -> Result<Com
 ///
 /// # Errors
 ///
-/// Returns [`Error::Server`] when the command channel fails, or
-/// [`Error::Command`] when the exit status is non-zero or the marker is
-/// missing.
+/// Returns the errors of [`RadioServer::send_command`], and [`Error::Command`]
+/// when the exit status is non-zero or the marker is missing.
 pub fn run_checked(server: &RadioServer, command: &str, timeout: Duration) -> Result<String> {
     let result = run(server, command, timeout)?;
     if result.exit_code != 0 {
@@ -131,13 +133,13 @@ mod tests {
 
     #[test]
     fn command_script_embeds_base_url_and_limit() {
-        let script = command_script("http://192.168.88.15:8000", 300);
+        let script = command_script("http://198.51.100.15:8000", 300);
         assert!(
             script.starts_with("#!/bin/sh\n"),
             "script must start with the shebang: {script}"
         );
         assert!(
-            script.contains("base=http://192.168.88.15:8000\n"),
+            script.contains("base=http://198.51.100.15:8000\n"),
             "script must embed the base URL: {script}"
         );
         assert!(

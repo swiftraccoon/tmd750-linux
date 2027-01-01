@@ -1,8 +1,11 @@
 # Troubleshooting
 
 This page lists common problems and how to fix them. Run the installer with
-`-v` to see the HTTP requests and commands exchanged with the radio. Exit code
-`0` means success, `1` means a failure and `2` means a usage error.
+`-v` to see the HTTP requests and commands exchanged with the radio.
+
+Exit code `0` means success, `1` a failure and `2` a usage error. `install` also
+exits with `1` when SSH works, but the original URL is not back or the reboot is
+not verified. Ctrl-C gives `130`, `SIGTERM` `143` and `SIGHUP` `129`.
 
 If you need to undo a change or recover the radio without SSH, see
 [Recovery](recovery.md).
@@ -13,24 +16,24 @@ If you need to undo a change or recover the radio without SSH, see
 tmd750-linux status
 ```
 
-`status` finds the radio on USB, says whether the original reflector hosts URL
-is back, checks your key, tries SSH, and reports the Dropbear service state
-(`active`, `inactive`, `failed`, `activating` or another systemd state) when
-reachable. It needs the radio connected by USB and, for the SSH checks, on the
-network. It uses the key path and SSH port recorded in the state file unless you
-override them. It exits 0 only when the radio is found and SSH succeeds;
-otherwise it prints the report and exits 1. While the state file says that the
-temporary URL may still be in the radio, `status` reads the radio's memory, and
-the radio starts again.
+`status` checks your key, tries SSH for up to 15 seconds, and reports the
+Dropbear service state (`active`, `inactive`, `failed`, `activating` or another
+systemd state) when reachable. Then it finds the radio on USB and says whether
+the original reflector hosts URL is back. It uses the key path and SSH port
+recorded in the state file unless you override them, and does not try SSH when
+the state names no installed file. It exits 0 only when the radio is found and
+SSH succeeds; otherwise it prints the report and exits 1. While the state file
+says that the temporary URL may still be in the radio, `status` reads the
+radio's memory, and the radio starts again.
 
-To preview what the installer would change without writing to the radio:
+To preview what the installer would change:
 
 ```sh
 tmd750-linux install --check
 ```
 
 It prints the planned changes and every blocker, and exits 0 only when the radio
-is ready. It writes nothing, but the radio starts again.
+is ready. It makes none of the changes, but the radio starts again.
 
 ## The radio is not found on USB
 
@@ -45,6 +48,14 @@ find the radio.
   finish booting.
 - **Another program holds the serial port.** Close radio programming tools,
   terminal programs and other serial monitors, then rerun.
+- **ModemManager on Linux.** It opens the panel port each time the radio starts,
+  to see whether it is a modem, and can hold it for some 20 seconds. By its
+  documentation, this line in a file in `/etc/udev/rules.d` prevents that; it
+  was not tested with the radio:
+
+  ```text
+  ATTRS{idVendor}=="2166", ENV{ID_MM_DEVICE_IGNORE}="1"
+  ```
 - **Wrong port selected.** List the serial ports and pass the right one:
 
   ```sh
@@ -84,6 +95,10 @@ lists why. Nothing was written.
 - **The access point list is full.** Clear a slot in Menu 711.
 - **A callsign, password or server is refused.**
   [Radio settings](configuration.md#radio-settings) says what the radio takes.
+- **The reflector hosts URL could not be put back.** It is empty, or the radio's
+  shell can run a part of it, because it has a sign such as `;`, `&` or a space.
+  Store a plain URL first, as in
+  [Recovery](recovery.md#restore-the-reflector-hosts-url).
 - **The firmware is not supported.** See
   [Unsupported firmware](#unsupported-firmware).
 
@@ -140,22 +155,24 @@ installer chose an address the radio cannot reach.
 
 ## The radio did not contact the laptop
 
-**Symptom:** The installer prints a timeout after writing the URL.
+**Symptom:** After writing the URL, the installer says that the radio did not
+download from its address, and lists what to check.
 
 **Causes and fixes:**
 
 1. Check Wi-Fi (Menu 710 On and Menu 711 associated) and that the radio and
    computer are on the same LAN. A stale Wi-Fi password is a known cause;
    supply fresh credentials with `--wlan-ssid` and `--wlan-password`.
-2. Check your firewall and the laptop IP address as described above.
+2. Check your firewall and the laptop IP address as described above. The
+   installer prints the address and the port that the radio has to reach.
 3. Power-cycle the radio and rerun `tmd750-linux install`.
 4. Try a fixed HTTP port with `--http-port 8080` and allow it in the firewall.
 5. If the radio's firmware or network requires HTTPS for the first URL, pass a
    short trusted HTTPS URL with `--probe-url`. It must start with `http://` or
    `https://`, and the whole payload must stay at most 96 bytes.
 
-On timeout the installer restores the original URL as a best effort. If the
-restore also fails, run `tmd750-linux restore-url` while the radio is on USB.
+The installer then restores the original URL. If that fails too, see
+[The URL was not restored](#the-url-was-not-restored).
 
 ## Unsupported firmware
 
@@ -178,10 +195,10 @@ free space.
 - The installer checks that `/etc` is an overlay with `upperdir=/mnt/upper`.
   If p19 is not mounted, the panel program did not mount it or p19 is damaged.
   Power-cycle the radio and retry. If it persists, see
-  [Recovery](recovery.md#p19-backups-and-restore).
-- p19 is 50 MiB and the bundle is about 2.65 MB. Check free space from the
-  command channel or serial console with `df -k /mnt` and remove old backups
-  under `/etc/dropbear.backup-*` if needed.
+  [Recovery](recovery.md#checking-p19-with-e2fsck).
+- p19 is 50 MiB and the bundle is about 2.65 MB. Check free space over SSH or
+  the serial console with `df -k /mnt`, and remove the
+  [backups of earlier versions](recovery.md#backups-of-earlier-versions).
 - A damaged p19 ext4 filesystem can fail to mount. The v1.03 updater
   auto-formats p19 on a bad ext4 or timeout, which erases the SSH install.
   Reinstall after the update, or check the filesystem with `e2fsck` as
@@ -197,10 +214,9 @@ session is open.
 login shell. The factory script starts a second `ex5240-Head_main` on the SSH
 pty; it competes with the panel program for the panel hardware.
 
-**Fix:** Rerun `tmd750-linux install` with the updated binary. It wraps the
-launch line in a running-instance check, verifies the script with `sh -n`, and
-restores the original on `uninstall`. If the guard is already present, the
-installer leaves it alone.
+**Fix:** Run `tmd750-linux install` again. It adds a guard that looks for the
+panel program, or replaces the one of an earlier version, and verifies the
+script with `sh -n`. `uninstall` takes the guard out again.
 
 Verify after the install and reboot:
 
@@ -210,8 +226,7 @@ sh -n /etc/profile.d/ex5240-head.sh
 ```
 
 There should be one `ex5240-Head_main` process. If two are already running,
-reboot after applying the guard. To restore the original script manually, copy
-`ex5240-head.sh` from the p19 backup directory as described in
+reboot after applying the guard. To take the guard out manually, see
 [Recovery](recovery.md#panel-profile-guard).
 
 ## SSH permission denied
@@ -243,8 +258,7 @@ reboot after applying the guard. To restore the original script manually, copy
 - **Root home or authorized keys.** The installer writes the key to
   `/etc/dropbear/home/.ssh/authorized_keys` and sets root's home in
   `/etc/passwd` to `/etc/dropbear/home`. If `/etc/passwd` was changed or the
-  key file is missing, rerun `tmd750-linux install`; it is idempotent and
-  rewrites the key and passwd entry.
+  key file is missing, run `tmd750-linux install` again; it writes both.
 - **Wrong port.** If you installed with `--ssh-port`, connect with `-p`:
 
   ```sh
@@ -283,11 +297,14 @@ turn off before powering it back on.
 After the shutdown the radio may restart on its own and SSH may come back, or
 it may stay off. If it stays off, press the power button once the microphone
 LEDs turn off. The installer prints this instruction and waits at least 600
-seconds (10 minutes) for SSH after a reboot for this reason. QuickBoot resume
-can also preserve the kernel boot ID and uptime; the installer uses the
-Dropbear main PID as the restart marker and accepts an observed down and up
-transition. If you will not be at the radio, use `--no-reboot`, power-cycle it
+seconds (10 minutes) for SSH after a reboot for this reason. It accepts only
+[another run of Dropbear](how-it-works.md#how-a-restart-is-recognized) as a
+restart. If you will not be at the radio, use `--no-reboot`, power-cycle it
 yourself later, and run `tmd750-linux status`.
+
+If the time runs out, the summary says `Verified after reboot: no`, and the exit
+code is 1. The install itself is complete then: wait until the radio is on and
+run `tmd750-linux status`.
 
 ## Dropbear is not running after a reboot
 
@@ -317,16 +334,19 @@ or power cycle.
 
 ## The URL was not restored
 
-**Symptom:** The radio's reflector hosts URL still points at your computer, or
-the installer reports that the restore failed.
+**Symptom:** The installer warns that it could not restore the URL, says
+`Original URL restored: no` in its summary and exits with 1. Or a second Ctrl-C,
+a crash or a power loss ended it. SSH can work all the same.
 
-**Fix:** Connect the radio by USB and run:
+**Fix:** Turn the radio off and on, turn WLAN (Menu 710) off, connect the radio
+by USB and run:
 
 ```sh
 tmd750-linux restore-url
 ```
 
-If the state file is missing, see
+Then turn WLAN on again. The installer prints the command with the `--state-dir`
+and `--port` that it needs. If the state file is missing, see
 [Recovery](recovery.md#restore-the-reflector-hosts-url).
 
 ## The radio IP address changed
@@ -336,9 +356,10 @@ device after a reboot or a DHCP lease change.
 
 **Causes and fixes:**
 
-- Find the radio's current address in your router's DHCP client list, or by
-  its WLAN MAC address in the ARP table.
-- Pass the new address:
+- `status` and `uninstall` look for the radio by its WLAN MAC address in the ARP
+  table of your computer, then at the address in the state file. The table has
+  only devices that the computer has exchanged packets with.
+- Find the radio's address in your router's DHCP client list and pass it:
 
   ```sh
   tmd750-linux status --radio-ip 192.168.1.57
@@ -377,7 +398,7 @@ is preferred when both are available.
 - Serial ports are named `COM3`, `COM4` and so on. Pass `--port COM3` if the
   automatic choice fails.
 - Windows support is best effort. The core logic is cross-platform and CI
-  tests Windows; hardware tests run on macOS and Linux.
+  tests Windows; the recorded runs with a radio were made on macOS.
 
 ## Still stuck
 

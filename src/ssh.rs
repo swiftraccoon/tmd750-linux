@@ -1,18 +1,20 @@
 //! SSH command construction, verification, and local network discovery.
 //!
 //! The installer talks to the radio as `root` with a dedicated key and a
-//! dedicated `known_hosts` file. It also finds the radio's address from the
-//! local ARP table when the DHCP lease changes.
+//! dedicated `known_hosts` file, which an [`SshClient`] holds. It also finds the
+//! radio's address from the local ARP table when the DHCP lease changes.
 
+use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
+use cli_console::aeprintln;
 use ssh_key::{HashAlg, PublicKey};
 
 use crate::error::{Error, Result};
+use crate::stop::Stop;
 
 /// SSH connection target for the radio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +36,11 @@ const PROBE_COMMAND: &str = "id";
 
 /// Command used to reboot the radio.
 const REBOOT_COMMAND: &str = "systemctl reboot";
+
+/// Command that prints what [`parse_dropbear_run`] reads, a line each.
+const DROPBEAR_RUN_COMMAND: &str = "systemctl show -p MainPID --value dropbear.service && \
+    cat /proc/sys/kernel/random/boot_id && \
+    systemctl show -p ExecMainStartTimestampMonotonic --value dropbear.service";
 
 /// The null device for OpenSSH configuration options.
 #[cfg(windows)]
@@ -112,7 +119,7 @@ pub fn ssh_command_line(key: &Path, target: &SshTarget) -> String {
 }
 
 /// Quote a value for the printed command line on the current platform.
-fn display_quote(value: &str) -> String {
+pub(crate) fn display_quote(value: &str) -> String {
     #[cfg(windows)]
     {
         if value.is_empty() {
@@ -184,94 +191,197 @@ fn ensure_known_hosts_parent(known_hosts: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Run a command over SSH and return its standard output.
-fn run_ssh(key: &Path, target: &SshTarget, known_hosts: &Path, command: &str) -> Result<String> {
-    ensure_known_hosts_parent(known_hosts)?;
-    let output = ssh_command(key, target, Some(known_hosts), command)
-        .output()
-        .map_err(|err| Error::Ssh(format!("could not run ssh for root@{}: {err}", target.host)))?;
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+/// Logs in to the radio as root with one key.
+///
+/// Every `ssh` that it starts is out of reach of Ctrl-C, so that a command which
+/// changes the radio is not cut off. The [`Stop`] ends the waits instead.
+#[derive(Debug, Clone)]
+pub struct SshClient {
+    key: PathBuf,
+    port: u16,
+    known_hosts: PathBuf,
+    stop: Stop,
+    /// Where `ssh` is looked for, unless that is the `PATH` of this program.
+    search_path: Option<OsString>,
+}
+
+impl SshClient {
+    /// A client that logs in at `port` with the private key `key`, and keeps the
+    /// host keys of the radio in the file `known_hosts`.
+    #[must_use]
+    pub fn new(key: &Path, port: u16, known_hosts: &Path, stop: &Stop) -> Self {
+        Self {
+            key: key.to_owned(),
+            port,
+            known_hosts: known_hosts.to_owned(),
+            stop: stop.clone(),
+            search_path: None,
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => stderr.into_owned(),
-        (false, true) => stdout.into_owned(),
-        (false, false) => format!("{stdout}\n{stderr}"),
-    };
-    Err(Error::SshCommand {
-        target: format!("root@{}", target.host),
-        command: command.to_owned(),
-        exit_code: output.status.code(),
-        output: combined,
+
+    /// Look for `ssh` in `path`, a list like that of the variable `PATH`.
+    #[must_use]
+    pub fn with_search_path(mut self, path: OsString) -> Self {
+        self.search_path = Some(path);
+        self
+    }
+
+    /// The radio at `host`, with the port of this client.
+    #[must_use]
+    pub fn target(&self, host: &str) -> SshTarget {
+        SshTarget {
+            host: host.to_owned(),
+            port: self.port,
+        }
+    }
+
+    /// Run `command` on the radio at `host` and return its standard output. A stop
+    /// does not end it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ssh`] if `ssh` cannot be started or the `known_hosts`
+    /// directory cannot be created, and [`Error::SshCommand`] when the remote
+    /// command exits with a non-zero status.
+    pub fn run(&self, host: &str, command: &str) -> Result<String> {
+        ensure_known_hosts_parent(&self.known_hosts)?;
+        let target = self.target(host);
+        let mut ssh = ssh_command(&self.key, &target, Some(&self.known_hosts), command);
+        if let Some(path) = &self.search_path {
+            let _ = ssh.env("PATH", path);
+        }
+        keep_from_ctrl_c(&mut ssh);
+        let output = ssh
+            .output()
+            .map_err(|err| Error::Ssh(format!("could not run ssh for root@{host}: {err}")))?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
+            (true, true) => String::new(),
+            (true, false) => stderr.into_owned(),
+            (false, true) => stdout.into_owned(),
+            (false, false) => format!("{stdout}\n{stderr}"),
+        };
+        Err(Error::SshCommand {
+            target: format!("root@{host}"),
+            command: command.to_owned(),
+            exit_code: output.status.code(),
+            output: combined,
+        })
+    }
+
+    /// Like [`Self::run`], for a command that only reads: a stop ends the wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::run`], and [`Error::Stopped`] after a stop.
+    pub fn ask(&self, host: &str, command: &str) -> Result<String> {
+        let (client, host, command) = (self.clone(), host.to_owned(), command.to_owned());
+        self.stop.wait_for(move || client.run(&host, &command))?
+    }
+
+    /// Wait until one of `hosts` accepts a root SSH login, and return it.
+    ///
+    /// They are tried in order until `timeout` expires. The error has the last SSH
+    /// failure then, so a host key mismatch or a connection error is visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Ssh`] if `hosts` is empty or if the timeout expires, and
+    /// [`Error::Stopped`] after a stop.
+    pub fn wait_for_login(&self, hosts: &[String], timeout: Duration) -> Result<String> {
+        let probe = |target: &SshTarget| self.ask(&target.host, PROBE_COMMAND);
+        let (host, _id) = wait_for_ssh_with(hosts, self.port, timeout, &self.stop, probe)?;
+        Ok(host)
+    }
+
+    /// Ask the radio to reboot. A stop does not end the call.
+    ///
+    /// A successful `systemctl reboot` normally exits zero. A dropped connection
+    /// can make `ssh` exit non-zero even though the reboot started, so the error
+    /// is returned for the caller to report while it verifies the restart.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::run`].
+    pub fn reboot(&self, host: &str) -> Result<()> {
+        let _output = self.run(host, REBOOT_COMMAND)?;
+        Ok(())
+    }
+
+    /// Read which run of Dropbear answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::ask`], and [`Error::Ssh`] when the radio
+    /// returns no process ID or no boot ID.
+    pub fn dropbear_run(&self, host: &str) -> Result<DropbearRun> {
+        parse_dropbear_run(&self.ask(host, DROPBEAR_RUN_COMMAND)?)
+    }
+
+    /// The SHA-256 fingerprint of the host key that the radio at `host` has shown,
+    /// as [`host_key_fingerprint`] finds it.
+    #[must_use]
+    pub fn fingerprint(&self, host: &str) -> Option<String> {
+        host_key_fingerprint(&self.known_hosts, host, self.port)
+    }
+
+    /// Accept another host key at the next login.
+    ///
+    /// A failure to remove the file is only a warning: the next login then says that
+    /// the host key has changed.
+    pub fn forget_host_keys(&self) {
+        let removed = std::fs::remove_file(&self.known_hosts);
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            let file = self.known_hosts.display();
+            aeprintln!("Warning: could not remove {file}: {error}");
+        }
+    }
+}
+
+/// Keep Ctrl-C from `command`. A terminal sends it to the whole process group.
+#[cfg(unix)]
+fn keep_from_ctrl_c(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    let _ = command.process_group(0);
+}
+
+/// Keep Ctrl-C from `command`. A console sends it to the whole process group.
+#[cfg(windows)]
+fn keep_from_ctrl_c(command: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+    let _ = command.creation_flags(CREATE_NEW_PROCESS_GROUP);
+}
+
+/// One run of Dropbear on the radio. Another one means that the radio or the
+/// service has started again.
+///
+/// The process ID alone does not tell: a start can give the same one again. Nor
+/// does the boot ID: `QuickBoot` keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropbearRun {
+    pid: String,
+    boot_id: String,
+    /// When systemd started it, in microseconds. Empty where systemd does not say.
+    started: String,
+}
+
+/// Parse the output of [`DROPBEAR_RUN_COMMAND`].
+fn parse_dropbear_run(output: &str) -> Result<DropbearRun> {
+    let mut lines = output.lines();
+    Ok(DropbearRun {
+        pid: parse_pid(lines.next().unwrap_or_default())?,
+        boot_id: parse_boot_id(lines.next().unwrap_or_default())?,
+        started: lines.next().unwrap_or_default().trim().to_owned(),
     })
-}
-
-/// Run a command over SSH and return its standard output.
-///
-/// # Errors
-///
-/// Returns [`Error::Ssh`] if `ssh` cannot be started or the `known_hosts`
-/// directory cannot be created, and [`Error::SshCommand`] when the remote
-/// command exits with a non-zero status.
-pub fn verify(key: &Path, target: &SshTarget, known_hosts: &Path, command: &str) -> Result<String> {
-    run_ssh(key, target, known_hosts, command)
-}
-
-/// Ask the radio to reboot over SSH.
-///
-/// A successful `systemctl reboot` normally exits zero. A dropped connection
-/// can make `ssh` exit non-zero even though the reboot started, so the error
-/// is returned for the caller to report while it verifies the restart.
-///
-/// # Errors
-///
-/// Returns [`Error::Ssh`] if `ssh` cannot be started or the `known_hosts`
-/// directory cannot be created, and [`Error::SshCommand`] when the reboot
-/// command exits with a non-zero status.
-pub fn reboot(key: &Path, target: &SshTarget, known_hosts: &Path) -> Result<()> {
-    let _output = run_ssh(key, target, known_hosts, REBOOT_COMMAND)?;
-    Ok(())
-}
-
-/// Read the radio's kernel boot ID over SSH.
-///
-/// The boot ID changes on a full boot. `QuickBoot` resume can preserve it, so it
-/// is not the only marker of a restart.
-///
-/// # Errors
-///
-/// Returns an error if the SSH command fails, the boot ID is empty, or the
-/// boot ID is not a UUID-shaped kernel boot ID.
-pub fn boot_id(key: &Path, target: &SshTarget, known_hosts: &Path) -> Result<String> {
-    let output = verify(
-        key,
-        target,
-        known_hosts,
-        "cat /proc/sys/kernel/random/boot_id",
-    )?;
-    parse_boot_id(&output)
-}
-
-/// Read the Dropbear main PID over SSH.
-///
-/// `QuickBoot` resume preserves the kernel boot ID and uptime but resets PIDs,
-/// so a changed Dropbear PID proves that the service restarted.
-///
-/// # Errors
-///
-/// Returns an error if the SSH command fails or the radio does not return a
-/// numeric PID.
-pub fn dropbear_pid(key: &Path, target: &SshTarget, known_hosts: &Path) -> Result<String> {
-    let output = verify(
-        key,
-        target,
-        known_hosts,
-        "systemctl show -p MainPID --value dropbear.service",
-    )?;
-    parse_pid(&output)
 }
 
 /// Parse the first non-empty line as a numeric PID.
@@ -366,34 +476,14 @@ pub fn host_key_fingerprint(known_hosts: &Path, host: &str, port: u16) -> Option
     }
 }
 
-/// Wait until one of the candidate addresses accepts a root SSH login.
-///
-/// Candidates are tried in order until `timeout` expires. The returned tuple
-/// is the address that answered and the output of the `id` command. On
-/// timeout the error includes the last SSH failure so a host key mismatch or
-/// connection error is visible.
-///
-/// # Errors
-///
-/// Returns an error if no candidates are given or if the timeout expires
-/// before a root login succeeds.
-pub fn wait_for_ssh(
-    key: &Path,
-    candidates: &[String],
-    port: u16,
-    known_hosts: &Path,
-    timeout: Duration,
-) -> Result<(String, String)> {
-    wait_for_ssh_with(candidates, port, timeout, |target| {
-        verify(key, target, known_hosts, PROBE_COMMAND)
-    })
-}
-
 /// Wait for a root SSH login using a probe function, retaining the last error.
+///
+/// Returns the address that answered and the output of the probe.
 fn wait_for_ssh_with(
     candidates: &[String],
     port: u16,
     timeout: Duration,
+    stop: &Stop,
     mut probe: impl FnMut(&SshTarget) -> Result<String>,
 ) -> Result<(String, String)> {
     if candidates.is_empty() {
@@ -417,6 +507,7 @@ fn wait_for_ssh_with(
                 Ok(output) => {
                     last_error = Some(format!("{host}: SSH login is not root: {}", output.trim()));
                 }
+                Err(error @ Error::Stopped(_)) => return Err(error),
                 Err(error) => last_error = Some(format!("{host}: {error}")),
             }
         }
@@ -434,7 +525,7 @@ fn wait_for_ssh_with(
                 .saturating_duration_since(now)
                 .min(Duration::from_secs(1))
         });
-        thread::sleep(sleep);
+        stop.sleep(sleep)?;
     }
 }
 
@@ -506,14 +597,6 @@ pub fn find_ips_by_mac(mac: &str) -> Vec<Ipv4Addr> {
         }
     }
     found
-}
-
-/// Find the first IPv4 address that currently owns a MAC address.
-///
-/// See [`find_ips_by_mac`] for the lookup and ordering.
-#[must_use]
-pub fn find_ip_by_mac(mac: &str) -> Option<Ipv4Addr> {
-    find_ips_by_mac(mac).into_iter().next()
 }
 
 /// Parse an ARP or neighbor table in `macOS`, Linux, or Windows format.
@@ -645,8 +728,10 @@ pub(crate) fn shell_quote_always(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::stop::tests::assert_stops;
 
     #[test]
     fn command_line_omits_default_port() {
@@ -862,9 +947,106 @@ mod tests {
     }
 
     #[test]
+    fn forgets_host_keys_and_ignores_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, "192.168.1.42 ssh-ed25519 AAAA\n").unwrap();
+        let ssh = SshClient::new(&dir.path().join("key"), 22, &path, &Stop::default());
+        ssh.forget_host_keys();
+        assert!(!path.exists(), "known_hosts should be removed");
+        ssh.forget_host_keys();
+    }
+
+    /// Make a program of a shell script.
+    ///
+    /// A shell writes the file. Linux runs none that is open for writing, and what
+    /// another test starts meanwhile would have it open if this process had.
+    #[cfg(unix)]
+    pub(crate) fn write_program(path: &Path, script: &str) {
+        const WRITE: &str = r#"printf '#!/bin/sh\n%s\n' "$1" > "$0" && chmod 755 "$0""#;
+
+        let mut shell = Command::new("/bin/sh");
+        let _ = shell.args(["-c", WRITE]).arg(path).arg(script);
+        assert!(shell.status().unwrap().success(), "{}", path.display());
+    }
+
+    /// A list for [`SshClient::with_search_path`] that begins with `dir`.
+    #[cfg(unix)]
+    pub(crate) fn search_path_from(dir: &Path) -> OsString {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(dir.to_owned()).chain(std::env::split_paths(&path));
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    /// A client whose `ssh` is `script`.
+    #[cfg(unix)]
+    fn client_with(dir: &Path, script: &str, stop: &Stop) -> SshClient {
+        write_program(&dir.join("ssh"), script);
+        SshClient::new(&dir.join("key"), 22, &dir.join("known_hosts"), stop)
+            .with_search_path(search_path_from(dir))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_ends_each_wait_for_ssh() {
+        const LONG: Duration = Duration::from_secs(60);
+        let hosts = ["192.0.2.1".to_owned()];
+        let dir = tempfile::tempdir().unwrap();
+
+        let hangs = |stop: &Stop| client_with(dir.path(), "exec sleep 60", stop);
+        assert_stops(|stop| hangs(&stop).ask("192.0.2.1", "id"));
+        assert_stops(|stop| hangs(&stop).wait_for_login(&hosts, LONG));
+        assert_stops(|stop| hangs(&stop).dropbear_run("192.0.2.1"));
+
+        let refused = |stop: &Stop| client_with(dir.path(), "exit 255", stop);
+        assert_stops(|stop| refused(&stop).wait_for_login(&hosts, LONG));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_leaves_a_command_that_changes_the_radio_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = Stop::default();
+        stop.ask(cli_console::Signal::Interrupt);
+        let own = format!("ps -o pgid= -p $$ -p {}", std::process::id());
+        let groups = client_with(dir.path(), &own, &stop).run("radio", "");
+        let groups = groups.unwrap();
+        let groups: Vec<&str> = groups.split_whitespace().collect();
+        assert_eq!(groups.len(), 2, "that of ssh and that of this program");
+        assert_ne!(groups[0], groups[1], "Ctrl-C goes to this program alone");
+    }
+
+    #[test]
+    fn a_restart_is_another_run_of_dropbear() {
+        const BOOT: &str = "12345678-1234-1234-1234-123456789abc";
+        const OTHER_BOOT: &str = "87654321-1234-1234-1234-123456789abc";
+        let run = |pid: &str, boot: &str, started: &str| {
+            parse_dropbear_run(&format!("{pid}\n{boot}\n{started}\n")).unwrap()
+        };
+        let before = run("1397", BOOT, "8123456");
+        assert_eq!(run("1397", BOOT, "8123456"), before, "it still runs");
+        for (after, what) in [
+            (run("1398", BOOT, "8123456"), "process"),
+            (run("1397", OTHER_BOOT, "8123456"), "boot"),
+            (run("1397", BOOT, "8123999"), "time of the start"),
+        ] {
+            assert_ne!(after, before, "another {what}");
+        }
+        let without_time = parse_dropbear_run(&format!("1397\n{BOOT}\n\n")).unwrap();
+        assert_eq!(without_time.started, "", "systemd need not say when");
+        assert!(
+            parse_dropbear_run(&format!("0\n{BOOT}\n0\n")).is_err(),
+            "Dropbear does not run"
+        );
+        assert!(parse_dropbear_run("1397\n").is_err(), "no boot ID");
+    }
+
+    #[test]
     fn wait_for_ssh_reports_the_last_error() {
         let candidates = vec!["192.168.1.42".to_owned()];
-        let error = wait_for_ssh_with(&candidates, 22, Duration::from_millis(10), |_target| {
+        let stop = Stop::default();
+        let short = Duration::from_millis(10);
+        let error = wait_for_ssh_with(&candidates, 22, short, &stop, |_target| {
             Err(Error::Ssh("host key changed".to_owned()))
         })
         .unwrap_err();
@@ -886,7 +1068,9 @@ mod tests {
     #[test]
     fn wait_for_ssh_rejects_a_non_root_login() {
         let candidates = vec!["192.168.1.42".to_owned()];
-        let error = wait_for_ssh_with(&candidates, 22, Duration::from_millis(10), |_target| {
+        let stop = Stop::default();
+        let short = Duration::from_millis(10);
+        let error = wait_for_ssh_with(&candidates, 22, short, &stop, |_target| {
             Ok("uid=1000(user)\n".to_owned())
         })
         .unwrap_err();
@@ -900,7 +1084,9 @@ mod tests {
     fn wait_for_ssh_tries_candidates_in_order() {
         let candidates = vec!["first".to_owned(), "second".to_owned()];
         let mut tried = Vec::new();
-        let (host, output) = wait_for_ssh_with(&candidates, 22, Duration::from_secs(1), |target| {
+        let stop = Stop::default();
+        let second = Duration::from_secs(1);
+        let (host, output) = wait_for_ssh_with(&candidates, 22, second, &stop, |target| {
             tried.push(target.host.clone());
             if target.host == "second" {
                 Ok("uid=0(root)\n".to_owned())
@@ -1093,10 +1279,6 @@ mod tests {
 
     #[test]
     fn invalid_mac_finds_no_address() {
-        assert!(
-            find_ip_by_mac("not-a-mac").is_none(),
-            "invalid MAC should return None without lookup"
-        );
         assert!(
             find_ips_by_mac("not-a-mac").is_empty(),
             "invalid MAC returns no addresses"
